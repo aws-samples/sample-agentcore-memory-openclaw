@@ -9,6 +9,9 @@
 #   3. ECR repository  create if missing (<STACK_NAME>-agent, scan on push)
 #   4. Build & push    linux/arm64 agent image, tagged with DEPLOYMENT_VERSION
 #   5. Lambda code     zip lambdas/cron/ to S3, keyed by a hash of its sources
+#      Relay images    build relay/ (tag = hash of its sources, so unchanged
+#                      code doesn't restart Signal) and mirror signal-cli by
+#                      digest into ECR
 #   6. Stack           create or update the CloudFormation stack (waits); the
 #                      template points the Lambda at that S3 object
 #
@@ -60,6 +63,12 @@ STACK_NAME="${STACK_NAME:-gp-agent}"
 TEMPLATE_FILE="${REPO_ROOT}/template.yaml"
 DOCKERFILE="${REPO_ROOT}/agent-container/Dockerfile"
 CRON_SRC_DIR="${REPO_ROOT}/lambdas/cron"
+RELAY_DIR="${REPO_ROOT}/relay"
+# signal-cli REST API 0.14.10, the linux/arm64 image from the multi-arch index
+# sha256:6b35b3527459..., pinned by its own digest (the relay runs on ARM).
+SIGNAL_IMAGE_SOURCE="${SIGNAL_IMAGE_SOURCE:-docker.io/bbernhard/signal-cli-rest-api@sha256:85abd4a5772c78e05c100b5db69e85a24523f47d4547db8df34ca5e752026495}"
+RELAY_CAPACITY_PROVIDER="${RELAY_CAPACITY_PROVIDER:-FARGATE_SPOT}"
+RELAY_DESIRED_COUNT="${RELAY_DESIRED_COUNT:-1}"
 
 # Unique per deploy: AgentCore only rolls a new container when the image URI
 # changes, so the tag must change every time.
@@ -95,6 +104,12 @@ stage_prerequisites() {
   ARTIFACT_BUCKET="${ARTIFACT_BUCKET:-${STACK_NAME}-cfn-${AWS_ACCOUNT_ID}-${AWS_REGION}}"
   IMAGE_URI="${REGISTRY}/${ECR_REPO_NAME}:${DEPLOYMENT_VERSION}"
   log "Region ${AWS_REGION} | Stack ${STACK_NAME} | Image ${IMAGE_URI}"
+  # A brand-new account has no ECS service-linked role until ECS is first
+  # used, and CloudFormation can't create the cluster without it.
+  if ! aws iam get-role --role-name AWSServiceRoleForECS >/dev/null 2>&1; then
+    aws iam create-service-linked-role --aws-service-name ecs.amazonaws.com >/dev/null \
+      || fail "Prerequisites" "could not create the ECS service-linked role."
+  fi
 }
 
 # Private bucket for CloudFormation templates and Lambda code (no public
@@ -112,7 +127,7 @@ ensure_artifact_bucket() {
        --public-access-block-configuration BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true \
     && aws s3api put-bucket-policy --bucket "$ARTIFACT_BUCKET" --policy "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Sid\":\"TLSOnly\",\"Effect\":\"Deny\",\"Principal\":\"*\",\"Action\":\"s3:*\",\"Resource\":[\"arn:aws:s3:::${ARTIFACT_BUCKET}\",\"arn:aws:s3:::${ARTIFACT_BUCKET}/*\"],\"Condition\":{\"Bool\":{\"aws:SecureTransport\":\"false\"}}}]}" \
     && aws s3api put-bucket-lifecycle-configuration --bucket "$ARTIFACT_BUCKET" \
-         --lifecycle-configuration '{"Rules":[{"ID":"expire-templates","Status":"Enabled","Filter":{"Prefix":"templates/"},"Expiration":{"Days":30}}]}' \
+         --lifecycle-configuration '{"Rules":[{"ID":"expire-templates","Status":"Enabled","Filter":{"Prefix":"templates/"},"Expiration":{"Days":30}},{"ID":"expire-signal-seed","Status":"Enabled","Filter":{"Prefix":"signal-seed/"},"Expiration":{"Days":1}}]}' \
     || fail "Template validation" "could not configure ${ARTIFACT_BUCKET}."
 }
 
@@ -127,21 +142,33 @@ stage_validate_template() {
     --region "$AWS_REGION" >/dev/null || fail "Template validation"
 }
 
-stage_ecr_repository() {
-  log "==> [3/6] ECR repository ${ECR_REPO_NAME}"
-  if ! aws ecr describe-repositories --repository-names "$ECR_REPO_NAME" \
+ensure_ecr_repository() {
+  local repo="$1"
+  if ! aws ecr describe-repositories --repository-names "$repo" \
         --region "$AWS_REGION" >/dev/null 2>&1; then
-    aws ecr create-repository --repository-name "$ECR_REPO_NAME" \
+    aws ecr create-repository --repository-name "$repo" \
       --image-scanning-configuration scanOnPush=true \
       --image-tag-mutability IMMUTABLE \
       --encryption-configuration encryptionType=KMS \
-      --region "$AWS_REGION" >/dev/null || fail "ECR repository"
-    log "Created ${ECR_REPO_NAME}."
+      --region "$AWS_REGION" >/dev/null || fail "ECR repository" "could not create ${repo}."
+    log "Created ${repo}."
   fi
-  # Every deploy pushes a new immutable tag; keep only the newest images.
-  aws ecr put-lifecycle-policy --repository-name "$ECR_REPO_NAME" --region "$AWS_REGION" \
+  # Deploys push new immutable tags; keep only the newest images.
+  aws ecr put-lifecycle-policy --repository-name "$repo" --region "$AWS_REGION" \
     --lifecycle-policy-text '{"rules":[{"rulePriority":1,"description":"Keep the 5 newest images","selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":5},"action":{"type":"expire"}}]}' \
-    >/dev/null || fail "ECR repository" "could not set the lifecycle policy."
+    >/dev/null || fail "ECR repository" "could not set the lifecycle policy on ${repo}."
+}
+
+ecr_tag_exists() {
+  aws ecr describe-images --repository-name "$1" --image-ids "imageTag=$2" \
+    --region "$AWS_REGION" >/dev/null 2>&1
+}
+
+stage_ecr_repository() {
+  log "==> [3/6] ECR repositories"
+  ensure_ecr_repository "$ECR_REPO_NAME"
+  ensure_ecr_repository "${STACK_NAME}-relay"
+  ensure_ecr_repository "${STACK_NAME}-signal"
 }
 
 stage_build_and_push() {
@@ -152,6 +179,33 @@ stage_build_and_push() {
   docker buildx build --platform "$PLATFORM" --file "$DOCKERFILE" \
     --tag "$IMAGE_URI" --provenance=false --push "$REPO_ROOT" >&2 \
     || fail "Build and push"
+}
+
+stage_relay_images() {
+  log "==> [5b/6] Relay images"
+  local hash relay_repo="${STACK_NAME}-relay" signal_repo="${STACK_NAME}-signal" signal_tag
+  hash="$(cd "$RELAY_DIR" && find Dockerfile requirements.txt relay -type f -name '*' ! -name '*.pyc' | LC_ALL=C sort \
+    | xargs cat | shasum -a 256 | cut -c1-16)"
+  RELAY_IMAGE_URI="${REGISTRY}/${relay_repo}:${hash}"
+  if ecr_tag_exists "$relay_repo" "$hash"; then
+    log "Relay unchanged (${hash})."
+  else
+    docker buildx build --platform "$PLATFORM" --file "${RELAY_DIR}/Dockerfile" \
+      --tag "$RELAY_IMAGE_URI" --provenance=false --push "$REPO_ROOT" >&2 \
+      || fail "Relay images" "relay build failed."
+  fi
+  signal_tag="0.14.10-$(printf '%s' "${SIGNAL_IMAGE_SOURCE##*sha256:}" | cut -c1-12)"
+  SIGNAL_IMAGE_URI="${REGISTRY}/${signal_repo}:${signal_tag}"
+  if ecr_tag_exists "$signal_repo" "$signal_tag"; then
+    log "signal-cli image already mirrored (${signal_tag})."
+  else
+    # Single-platform pull/tag/push (ECR's immutable tags reject buildx's
+    # multi-arch copy, which writes each child manifest under the tag).
+    docker pull --platform linux/arm64 "$SIGNAL_IMAGE_SOURCE" >&2 \
+      && docker tag "$SIGNAL_IMAGE_SOURCE" "$SIGNAL_IMAGE_URI" \
+      && docker push "$SIGNAL_IMAGE_URI" >&2 \
+      || fail "Relay images" "could not mirror ${SIGNAL_IMAGE_SOURCE}."
+  fi
 }
 
 stage_package_lambda() {
@@ -216,7 +270,11 @@ stage_deploy_stack() {
       "DeploymentVersion=${DEPLOYMENT_VERSION}" \
       "ContainerImageUri=${IMAGE_URI}" \
       "CronCodeS3Bucket=${ARTIFACT_BUCKET}" \
-      "CronCodeS3Key=${CRON_CODE_KEY}" >&2 \
+      "CronCodeS3Key=${CRON_CODE_KEY}" \
+      "RelayImageUri=${RELAY_IMAGE_URI}" \
+      "SignalImageUri=${SIGNAL_IMAGE_URI}" \
+      "RelayCapacityProvider=${RELAY_CAPACITY_PROVIDER}" \
+      "RelayDesiredCount=${RELAY_DESIRED_COUNT}" >&2 \
     || fail "Stack deploy" "see the CloudFormation console events for ${STACK_NAME}."
 }
 
@@ -227,6 +285,7 @@ main() {
   stage_ecr_repository
   stage_build_and_push
   stage_package_lambda
+  stage_relay_images
   stage_deploy_stack
   log "Done. Stack outputs:"
   aws cloudformation describe-stacks --stack-name "$STACK_NAME" --region "$AWS_REGION" \

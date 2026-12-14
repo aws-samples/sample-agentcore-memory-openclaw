@@ -1,0 +1,6 @@
+# AWS SDK (Apache-2.0)
+boto3>=1.40.0
+# Websocket client for the signal-cli receive stream (BSD-3-Clause)
+websockets>=14.0
+# IANA timezone data for zoneinfo (Apache-2.0)
+tzdata>=2025.2

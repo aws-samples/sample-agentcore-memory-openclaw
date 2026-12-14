@@ -26,6 +26,17 @@ Python dependencies
    pydantic, mcp, opentelemetry, jsonschema, pyyaml, docstring-parser, watchdog;
    all permissive licenses: BSD/MIT/Apache-2.0)
 
+5) websockets — BSD-3-Clause — https://github.com/python-websockets/websockets
+   (Signal relay)
+6) tzdata — Apache License 2.0 — https://github.com/python/tzdata
+
+Run as a separate, unmodified container (mirrored by digest into your own
+private ECR; not bundled with or linked into this project's code):
+
+7) signal-cli-rest-api (bbernhard) — MIT — https://github.com/bbernhard/signal-cli-rest-api
+8) signal-cli (AsamK) — GPL-3.0 — https://github.com/AsamK/signal-cli
+   (inside the image above; the relay talks to it over HTTP on localhost)
+
 Test-only (not shipped): pytest (MIT), hypothesis (MPL-2.0).
 
 ================================================================================

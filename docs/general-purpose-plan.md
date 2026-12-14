@@ -319,10 +319,23 @@ Record this table in `docs/threat-model.md`.
      context and on every schedule (`ScheduleExpressionTimezone`).
    - A turn that deletes memories is not persisted, so extraction can't re-learn
      the fact from the request itself.
-3. **Signal channel.**
-   - Number, registration, PIN.
-   - Relay service, EFS, SQS; the Cron Lambda delivers through SQS.
-   - Allowlist your number; verify the safety number. **First deploy.**
+3. **Signal channel.** ✅ Infrastructure done (Dec 2026).
+   - One Fargate Spot task (ARM64, 0.5 vCPU / 1 GB), three containers: `seed`
+     (one-time copy of the config into EFS, then deletes the upload),
+     `signal` (signal-cli REST API 0.14.10, json-rpc mode, localhost only) and
+     `relay` (`relay/`: Signal <-> AgentCore, reminders from SQS, heartbeat).
+   - Public subnets, no inbound rules, no NAT. EFS encrypted with the stack
+     key, TLS-only, mountable only by the relay role through a uid-1000 access
+     point, AWS Backup on, retained on stack delete.
+   - Deployments stop the old task first (max 100%): the account never runs
+     twice.
+   - Allowlist in SSM (`/<stack>/signal/allowlist`, SecureString), edited
+     with `scripts/signal-allow.sh` (prompted, never echoed); re-read every
+     minute. One conversation session per user per local day.
+   - Alerts: `relay-down` (no heartbeat for 10 min, emails again on recovery)
+     and an immediate email on Fargate Spot interruption.
+   - `scripts/signal-migrate.sh` moved the locally registered account.
+   - To do: allowlist the owner's number, verify the safety number.
 4. **Web companion and privacy core.**
    - Cognito and the site.
    - Presidio at every redaction point.
