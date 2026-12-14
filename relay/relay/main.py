@@ -39,6 +39,7 @@ from .core import (
     local_now,
     parse_envelope,
     parse_vault_command,
+    reply_notices,
     reply_text,
     sender_key,
     session_id_for,
@@ -172,7 +173,12 @@ class Relay:
             self.handle_vault_command(message, command)
             return
         self.api.typing(self.account, message.reply_to)
-        self.send(message.reply_to, self.answer(message))
+        text, notices = self.answer(message)
+        self.send(message.reply_to, text)
+        for notice in notices:
+            # Plain text, exactly as built by the runtime: what you approve is
+            # what gets sent.
+            self.api.send(self.account, message.reply_to, notice, styled=False)
 
     def handle_vault_command(self, message: InboundMessage, command: Any) -> None:
         """/vault commands go straight to the vault: never to Andy or memory."""
@@ -198,7 +204,7 @@ class Relay:
         except SignalApiError as exc:
             logger.warning("Could not delete a revealed value: %s", exc)
 
-    def answer(self, message: InboundMessage) -> str:
+    def answer(self, message: InboundMessage) -> tuple[str, list[str]]:
         images = []
         for attachment in usable_images(message.attachments):
             try:
@@ -208,7 +214,7 @@ class Relay:
             except SignalApiError as exc:
                 logger.warning("Could not fetch an attachment: %s", exc)
         if not message.text.strip() and not images:
-            return "I can only read text and images (JPEG, PNG, GIF, WebP) for now."
+            return "I can only read text and images (JPEG, PNG, GIF, WebP) for now.", []
         session_id = session_id_for(message.user_id, local_now(self.timezone_name))
         # Sensitive values go to the vault before anything leaves the relay.
         text, redactions = redact_and_store(message.text, message.user_id, self.vault_store)
@@ -233,7 +239,7 @@ class Relay:
             "Answered user=%s ok=%s images=%d in %.1fs",
             message.user_id, bool(body.get("ok")), len(images), time.monotonic() - started,
         )
-        return reply_text(body)
+        return reply_text(body), reply_notices(body)
 
     def send(self, recipient: str, text: str) -> None:
         if not text:

@@ -1,0 +1,2 @@
+# The Lambda runtime's bundled boto3 predates AgentCore Identity's CompleteResourceTokenAuth.
+boto3>=1.40

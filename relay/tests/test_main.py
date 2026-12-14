@@ -206,3 +206,19 @@ def test_sensitive_values_are_vaulted_before_andy_sees_them():
     assert payload["redactions"] == [{"label": "ssn", "kind": "ssn", "stored": True}]
     assert relay.vault_store.calls == [("store", "owner", ["123-45-6789"])]
     assert relay.api.sent[0][1] == "Stored your 🔐ssn."
+
+
+def test_notices_go_out_verbatim_as_separate_plain_messages():
+    relay = _relay(body={"ok": True, "text": "Ready for your **✅**.",
+                         "notices": ["📨 Reply ✅ to send:\n\nTo: bob@example.com\n\n5*3*2 = 30"]})
+    sent_styles = []
+    original = relay.api.send
+
+    def spy(account, recipient, text, styled=True):
+        sent_styles.append(styled)
+        return original(account, recipient, text, styled)
+
+    relay.api.send = spy
+    relay.handle_event(_event("send bob the maths"))
+    assert [t for _, t in relay.api.sent] == ["Ready for your **✅**.", "📨 Reply ✅ to send:\n\nTo: bob@example.com\n\n5*3*2 = 30"]
+    assert sent_styles == [True, False]

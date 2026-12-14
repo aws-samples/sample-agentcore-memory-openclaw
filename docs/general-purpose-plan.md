@@ -220,32 +220,66 @@ passport, driver's licence and AWS secret keys.
 
 ## 7. Connectors and prompt injection
 
-**AgentCore Gateway** exposes Gmail, Calendar and Drive as MCP tools.
-**AgentCore Identity** keeps the Google OAuth tokens, so neither the container nor
-the model ever holds one.
+*Phase 5a built Dec 2026: Gmail, Calendar, Drive.*
 
-**Google setup:**
-- Your own Google Cloud project and OAuth client, with yourself as test user.
-- An app left in "Testing" status gets refresh tokens that **expire after about 7
-  days**: sign in again weekly, or publish the app.
-- Minimum scopes: `gmail.readonly`, `gmail.compose`, then `gmail.send` last;
-  `calendar.events`; `drive.readonly`.
+**Tokens: AgentCore Identity**, not our code, holds the Google OAuth tokens:
+- Its token vault stores and refreshes them, and a `GoogleOauth2` credential
+  provider holds the client secret in Secrets Manager.
+- Each turn, the runtime gets a short-lived access token with
+  `GetWorkloadAccessTokenForUserId` and then `GetResourceOauth2Token`
+  (`USER_FEDERATION`, `access_type=offline`).
+- The model never sees the token, and it is never logged.
 
-| Tool class | Examples | Policy |
-|---|---|---|
-| Read | search mail, list events, read a doc | Allowed; marks the turn untrusted |
-| Reversible write | draft, tentative event | Allowed; the reply tells you it happened |
-| Side effect | send email, invite others, share a doc | Pending action; runs only after you approve the exact content |
+**Direct REST calls, not AgentCore Gateway.** The tools are plain Strands tools
+that call the Gmail, Calendar and Drive APIs. This keeps policy in our code:
+untrusted wrapping, masking, approvals and the no-memory rule. A Gateway would
+add another inbound auth layer and OpenAPI specs while giving us less control.
 
-**Prompt injection is the main risk.** The agent reads untrusted email, holds private
-data, and can send. Mitigations:
-1. **Every send needs your approval**, showing the exact recipients and body. This is
-   the one safeguard that doesn't rely on the model.
-2. **No vault access** once the turn has read untrusted content.
-3. **Turns that read email or Drive use `extractionMode=SKIP`.** A fact from email
-   becomes a memory only when you confirm it.
-4. **Tool results are wrapped in delimiters** and labeled as data. This helps, but it
-   isn't a guarantee.
+**Signing in over Signal (session binding):**
+1. The first time, the tool can't get a token. The runtime stores AgentCore's
+   authorization URL and session under a random one-time code (state table,
+   10 minutes). It then appends a link to our sign-in Lambda, `/start?n=<code>`,
+   to the reply as a notice.
+2. `/start` sets an HttpOnly cookie and redirects to Google.
+3. Google redirects to AgentCore, which redirects to `/callback?session_id=…`.
+4. The Lambda finishes the sign-in (`CompleteResourceTokenAuth`) only if
+   the browser's cookie matches that session, then spends the code.
+
+The workload identity only allows our `/callback` as a return URL. AgentCore's
+hosted ConsentPortal needs an inbound IdP, which is overkill for one user.
+
+**Google setup** (`scripts/google-setup.sh`):
+- Use your own Cloud project and a Web OAuth client, with yourself as a test
+  user.
+- Scopes: `gmail.readonly`, `gmail.compose`, `calendar.events`,
+  `drive.readonly`.
+- An app in "Testing" status gets refresh tokens that **expire after 7 days**.
+  Publishing it ("In production", unverified, personal use) removes the
+  expiry, at the cost of an "unverified app" warning when you sign in.
+
+| Tool | Policy |
+|---|---|
+| `gmail_search`, `gmail_read`, `calendar_events`, `drive_search`, `drive_read` | Allowed. Marks the turn untrusted; results are masked and wrapped in `<untrusted_data>` |
+| `gmail_draft`, `calendar_add` (own calendar, `sendUpdates=none`, no attendees) | Allowed; a notice in the reply says what happened |
+| `gmail_send` | Stored as the single pending action (1 hour). A bare ✅ from you sends exactly that email, without the model; ❌ cancels |
+
+**Prompt-injection mitigations:**
+1. **Every send needs your ✅.** The email is shown verbatim as a separate
+   plain-text Signal message, built by the tool rather than the model. The ✅
+   is matched by the runtime from your own message, never from a reminder or
+   from content.
+2. **No new memories in a tainted turn.** `remember` refuses. The turn is saved
+   as a blob event, which stays in the conversation history, but long-term
+   extraction skips it (verified: nothing was extracted).
+3. **No secrets go out.** Emails and events containing vault placeholders or
+   sensitive numbers are refused. The runtime can only store to the vault,
+   never read it.
+4. **Delimiters.** Content is wrapped in delimiters and labelled as data, and
+   attempts to close the wrapper are neutralized. This helps, but it isn't a
+   guarantee.
+
+**Later (5b):** calendar invites with attendees and Drive sharing, both behind
+the same ✅ flow.
 
 ---
 
@@ -361,7 +395,7 @@ Record this table in `docs/threat-model.md`.
    - Vault and passkey reveal.
    - Policy hooks, pending actions and approvals.
    - Test: SSN, card and passport values never reach `CreateEvent`, logs or the model.
-5. **Connectors.**
+5. **Connectors** (5a ✅ Dec 2026: Gmail, Calendar, Drive with ✅ approvals; see §7).
    - Google OAuth client; Identity credential provider; Gateway targets.
    - Turn on in this order: read + draft, then Calendar and Drive, then send.
    - Test: a planted malicious email causes no send and no vault read.

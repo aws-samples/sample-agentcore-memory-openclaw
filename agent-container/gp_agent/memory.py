@@ -20,6 +20,8 @@ those filters BEFORE the vector search. Filtering on a non-indexed key raises
 
 from __future__ import annotations
 
+import json
+
 import logging
 import uuid
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
@@ -502,6 +504,8 @@ class AgentMemory:
         session_id: str,
         messages: list[dict[str, str]],
         metadata: Optional[dict[str, dict[str, str]]] = None,
+        *,
+        extract: bool = True,
     ) -> bool:
         """Persist a turn via ``CreateEvent`` (triggers async extraction).
 
@@ -514,19 +518,30 @@ class AgentMemory:
             messages: Ordered ``{"role", "content"}`` turns.
             metadata: Optional event metadata (not CMK-encrypted; never
                 sensitive).
+            extract: ``False`` saves the turn as a blob event: it is still
+                conversation history, but long-term extraction skips it (for
+                turns that read email or documents, which could otherwise
+                plant false memories).
 
         Returns:
             ``True`` when the event was created.
         """
-        payload = [
-            {
-                "conversational": {
-                    "content": {"text": str(message.get("content", ""))},
-                    "role": _normalize_role(message.get("role")),
+        if extract:
+            payload = [
+                {
+                    "conversational": {
+                        "content": {"text": str(message.get("content", ""))},
+                        "role": _normalize_role(message.get("role")),
+                    }
                 }
-            }
-            for message in messages
-        ]
+                for message in messages
+            ]
+        else:
+            payload = [
+                {"blob": json.dumps({"kind": "turn", "role": _normalize_role(m.get("role")),
+                                     "text": str(m.get("content", ""))})}
+                for m in messages
+            ]
         kwargs: dict[str, Any] = {
             "memoryId": self._memory_id,
             "actorId": user_id,
@@ -639,6 +654,8 @@ def events_to_messages(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
     for event in reversed(events):
         for item in event.get("payload") or []:
             conv = item.get("conversational") if isinstance(item, dict) else None
+            if not conv and isinstance(item, dict) and isinstance(item.get("blob"), str):
+                conv = _blob_turn(item["blob"])
             if not conv:
                 continue
             role = {"USER": "user", "ASSISTANT": "assistant"}.get(str(conv.get("role", "")).upper())
@@ -656,3 +673,14 @@ def events_to_messages(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
     while messages and messages[-1]["role"] != "assistant":
         messages.pop()
     return messages
+
+
+def _blob_turn(blob: str) -> Optional[dict[str, Any]]:
+    """A turn saved with ``extract=False``, in conversational shape."""
+    try:
+        data = json.loads(blob)
+    except ValueError:
+        return None
+    if not isinstance(data, dict) or data.get("kind") != "turn":
+        return None
+    return {"role": data.get("role"), "content": {"text": data.get("text", "")}}

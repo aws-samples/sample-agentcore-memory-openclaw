@@ -17,8 +17,12 @@ Per turn: validate the user, apply any persona-mode command, retrieve
 memories, load the session's recent history, run the Strands agent with this
 turn's tools, persist the user's message and the reply.
 
-Phase 4 adds Presidio redaction of the inbound message and of the reply before
-``CreateEvent``.
+Privacy: sensitive values are moved to the vault before anything else sees
+the message (see ``gp_privacy``), and the reply is checked again before it is
+saved or returned.
+
+Approvals: when an action (an email) is waiting, a bare ✅ or ❌ from the user
+runs or cancels exactly what was shown, without the model.
 """
 
 from __future__ import annotations
@@ -42,6 +46,7 @@ from .persona_mode import (
     mode_change_note,
 )
 from .scheduling import ReminderScheduler, build_cron_nudge_prompt, interpret_cron_response
+from .google import OutgoingEmail
 from .tools import Permissions, TurnContext, build_tools
 from gp_privacy.vault import Redaction, VaultClient, privacy_note, redact_and_store
 
@@ -96,6 +101,8 @@ class AgentRuntime:
         timezone_name: str = DEFAULT_TIMEZONE,
         history_turns: int = HISTORY_TURNS,
         vault: Optional[VaultClient] = None,
+        google: Any = None,
+        state: Any = None,
     ) -> None:
         self._memory = memory
         self._agent = agent
@@ -109,6 +116,8 @@ class AgentRuntime:
         self._tz = ZoneInfo(timezone_name)
         self._history_turns = history_turns
         self._vault = vault
+        self._google = google
+        self._state = state
 
     def handle_invocation(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Run one turn and return a response envelope.
@@ -139,6 +148,13 @@ class AgentRuntime:
         invocation_type = str(payload.get("invocation_type", "")).strip().lower()
         is_cron = invocation_type == CRON_INVOCATION_TYPE
         task_type = str(payload.get("task_type") or message or "scheduled_check").strip()
+
+        if not is_cron:
+            decision = approval_decision(message)
+            if decision and self._state is not None:
+                handled = self._handle_approval(user_id, decision)
+                if handled is not None:
+                    return handled
 
         # Andy's hidden directive: a command in the user's own message switches
         # the persona for this and every later turn (never from cron or tools).
@@ -176,6 +192,8 @@ class AgentRuntime:
                     scheduler=self._scheduler,
                     search=lambda query: self._memory.retrieve(user_id, query),
                     vault=self._vault,
+                    google=self._google,
+                    state=self._state,
                 )
                 history = self._memory.recent_turns(user_id, session_id, self._history_turns)
                 response_text = self._agent.chat(
@@ -211,6 +229,11 @@ class AgentRuntime:
             logger.info("Tool actions this turn: %s", ",".join(ctx.actions))
         # Backstop on the reply too (e.g. the model read a number off a photo).
         response_text, reply_redactions = redact_and_store(response_text, user_id, self._vault)
+        # Notices (sign-in links, the email awaiting ✅) come from the tools, not
+        # the model, so it can't alter or hide them. The relay sends each as its
+        # own plain-text message (no styling that could hide characters).
+        notices = list(ctx.notices) if ctx else []
+        untrusted_turn = bool(ctx and ctx.untrusted)
 
         # Not persisted: a mode-switch turn (so extraction never stores "Andy
         # was upgraded" as a fact) and a turn that deleted memories (so
@@ -223,13 +246,15 @@ class AgentRuntime:
                 session_id,
                 [
                     {"role": "USER", "content": message},
-                    {"role": "ASSISTANT", "content": response_text},
+                    {"role": "ASSISTANT", "content": "\n\n".join([response_text.strip(), *notices]).strip()},
                 ],
+                extract=not untrusted_turn,
             )
 
         return {
             "ok": True,
             "text": response_text,
+            "notices": notices,
             "metadata": {
                 "model_id": self._model_id,
                 "memory_records_retrieved": len(assembled),
@@ -239,8 +264,53 @@ class AgentRuntime:
                 "tool_actions": list(ctx.actions) if ctx else [],
                 "persona_mode": mode.value,
                 "redactions": len(redactions) + len(reply_redactions),
+                "untrusted_content": untrusted_turn,
             },
         }
+
+    def _handle_approval(self, user_id: str, decision: str) -> Optional[dict[str, Any]]:
+        """Run or cancel the pending action; ``None`` when nothing is pending."""
+        pending = self._state.take_pending(user_id)
+        if pending is None:
+            return None
+        if decision == "cancel":
+            text = "❌ Cancelled. Nothing was sent."
+        elif pending["kind"] == "gmail_send" and self._google is not None:
+            text = self._send_email(user_id, OutgoingEmail.from_dict(pending["data"]))
+        else:
+            text = "That action can't be run any more."
+        logger.info("Approval %s for %s", decision, pending["kind"])
+        return {"ok": True, "text": text,
+                "metadata": {"model_id": None, "transcript_persisted": False,
+                             "tool_actions": [f"{pending['kind']}_{decision}"]}}
+
+    def _send_email(self, user_id: str, email: OutgoingEmail) -> str:
+        from .google import GoogleApi, GoogleError, NotConnected
+
+        try:
+            GoogleApi(self._google.access_token(user_id)).gmail_send(email)
+        except NotConnected:
+            return "⚠️ Not sent: Google access has expired. Ask Andy again after reconnecting."
+        except (GoogleError, PermissionError) as exc:
+            return f"⚠️ Not sent: {exc}"
+        except Exception:  # noqa: BLE001
+            logger.exception("Sending the approved email failed")
+            return "⚠️ Not sent: Gmail is unavailable right now. Try again in a minute."
+        return f"✅ Sent to {', '.join(email.to)}: “{email.subject}”."
+
+
+_APPROVE = re.compile(r"^(✅|👍|☑️|✔️|approve|approved|send|send it|yes,? send( it)?)$", re.IGNORECASE)
+_CANCEL = re.compile(r"^(❌|👎|✖️|cancel|don'?t send( it)?|no,? (cancel|don'?t send( it)?))$", re.IGNORECASE)
+
+
+def approval_decision(message: str) -> Optional[str]:
+    """``"approve"``/``"cancel"`` when the whole message is an approval reply."""
+    text = re.sub(r"[\s.!]+$", "", (message or "").strip())
+    if _APPROVE.match(text):
+        return "approve"
+    if _CANCEL.match(text):
+        return "cancel"
+    return None
 
 
 def _relay_redactions(payload: dict[str, Any]) -> list[Redaction]:

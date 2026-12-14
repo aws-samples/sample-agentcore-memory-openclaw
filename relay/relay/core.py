@@ -173,6 +173,13 @@ def build_payload(message: InboundMessage, session_id: str, images: list[dict[st
     return payload
 
 
+def reply_notices(body: dict[str, Any]) -> list[str]:
+    """Runtime notices (sign-in links, emails awaiting ✅): sent verbatim."""
+    if not body.get("ok") or not isinstance(body.get("notices"), list):
+        return []
+    return [str(n).strip() for n in body["notices"][:5] if str(n).strip()]
+
+
 def reply_text(body: dict[str, Any]) -> str:
     """What to send back for a runtime response envelope."""
     if body.get("ok"):

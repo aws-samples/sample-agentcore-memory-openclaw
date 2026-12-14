@@ -92,6 +92,20 @@ Parameters:
     MinLength: 1
     Description: S3 key of the vault Lambda zip (set by scripts/deploy.sh).
 
+  GoogleConnectCodeS3Key:
+    Type: String
+    MinLength: 1
+    Description: S3 key of the Google sign-in Lambda zip (set by scripts/deploy.sh).
+
+  GoogleProviderName:
+    Type: String
+    Default: gp-agent-google
+    AllowedPattern: '[a-zA-Z0-9_-]{1,64}'
+    Description: >-
+      AgentCore Identity OAuth2 credential provider for Google. Created outside
+      the stack by scripts/google-setup.sh, so the client secret never appears
+      in a template or parameter.
+
   RelayImageUri:
     Type: String
     MinLength: 1
@@ -381,6 +395,13 @@ Resources:
             Principal:
               AWS: !GetAtt RelayTaskRole.Arn
             Action: [kms:Decrypt, kms:DescribeKey]
+            Resource: '*'
+          # The Google sign-in Lambda reads its one-time code from the state table.
+          - Sid: AllowGoogleConnectRole
+            Effect: Allow
+            Principal:
+              AWS: !GetAtt GoogleConnectRole.Arn
+            Action: [kms:Decrypt, kms:GenerateDataKey, kms:DescribeKey]
             Resource: '*'
           - Sid: AllowCloudWatchLogs
             Effect: Allow
@@ -786,6 +807,29 @@ Resources:
         PointInTimeRecoveryEnabled: true
 
   # ----------------------------------------------------------------------------
+  # Short-lived agent state: Google sign-in codes (10 min) and the action
+  # waiting for the user's ✅ (1 h). Items expire via TTL.
+  # ----------------------------------------------------------------------------
+  StateTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub '${AWS::StackName}-state'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: pk
+          AttributeType: S
+      KeySchema:
+        - AttributeName: pk
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: expires_at
+        Enabled: true
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+        KMSMasterKeyId: !Ref EncryptionKey
+
+  # ----------------------------------------------------------------------------
   # Outbound queue: reminders for the Signal relay to deliver
   # ----------------------------------------------------------------------------
   OutboundDeadLetterQueue:
@@ -829,6 +873,11 @@ Resources:
         MODEL_ID: !Ref ModelId
         USER_TIMEZONE: !Ref UserTimezone
         VAULT_STORE_FUNCTION: !Sub '${AWS::StackName}-vault-store'
+        STATE_TABLE: !Ref StateTable
+        GOOGLE_PROVIDER: !Ref GoogleProviderName
+        GOOGLE_WORKLOAD: !Ref AndyWorkloadIdentity
+        GOOGLE_RETURN_URL: !Sub '${GoogleConnectUrl.FunctionUrl}callback'
+        GOOGLE_CONNECT_URL: !GetAtt GoogleConnectUrl.FunctionUrl
         MEMORY_ID: !GetAtt AgentCoreMemory.MemoryId
         USER_SETTINGS_TABLE: !Ref UserSettingsTable
         AWS_REGION: !Ref AWS::Region
@@ -1199,6 +1248,130 @@ Resources:
           - Effect: Allow
             Action: lambda:InvokeFunction
             Resource: !GetAtt VaultStoreFunction.Arn
+
+  # ----------------------------------------------------------------------------
+  # Google connectors (Phase 5): AgentCore Identity keeps the OAuth tokens.
+  # ----------------------------------------------------------------------------
+  # Andy's identity for outbound OAuth. Google sign-ins may only return to our
+  # own sign-in endpoint.
+  AndyWorkloadIdentity:
+    Type: AWS::BedrockAgentCore::WorkloadIdentity
+    Properties:
+      Name: !Sub '${AWS::StackName}-andy'
+      AllowedResourceOauth2ReturnUrls:
+        - !Sub '${GoogleConnectUrl.FunctionUrl}callback'
+
+  RuntimeGooglePolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: GoogleViaAgentCoreIdentity
+      Roles: [!Ref RuntimeExecutionRole]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: TokensForThisAgentOnly
+            Effect: Allow
+            Action:
+              - bedrock-agentcore:GetWorkloadAccessTokenForUserId
+              - bedrock-agentcore:GetResourceOauth2Token
+            Resource:
+              - !Sub 'arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:workload-identity-directory/default'
+              - !Sub 'arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:workload-identity-directory/default/workload-identity/${AWS::StackName}-andy'
+              - !Sub 'arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:token-vault/default'
+              - !Sub 'arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:token-vault/default/oauth2credentialprovider/${GoogleProviderName}'
+          - Sid: ProviderClientSecret
+            Effect: Allow
+            Action: secretsmanager:GetSecretValue
+            Resource: !Sub 'arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:bedrock-agentcore-identity!default/oauth2/${GoogleProviderName}*'
+          - Sid: StateTable
+            Effect: Allow
+            Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:DeleteItem]
+            Resource: !GetAtt StateTable.Arn
+
+  GoogleConnectLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-google-connect'
+      RetentionInDays: !Ref LogRetentionDays
+
+  GoogleConnectRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${AWS::StackName}-google-connect-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: GoogleConnect
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt GoogleConnectLogGroup.Arn
+              # Only sign-in codes, never the pending actions.
+              - Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:UpdateItem]
+                # By name: the key policy names this role and the table uses
+                # the key, so !GetAtt StateTable.Arn would be circular.
+                Resource: !Sub 'arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${AWS::StackName}-state'
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys: ['connect#*']
+              - Effect: Allow
+                Action: bedrock-agentcore:CompleteResourceTokenAuth
+                Resource:
+                  - !Sub 'arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:workload-identity-directory/default'
+                  - !Sub 'arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:workload-identity-directory/default/workload-identity/${AWS::StackName}-andy'
+                  - !Sub 'arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:token-vault/default'
+                  - !Sub 'arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:token-vault/default/oauth2credentialprovider/${GoogleProviderName}'
+
+  GoogleConnectFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: GoogleConnectLogGroup
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-google-connect'
+      Description: Finishes Google sign-in for AgentCore Identity (session binding)
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: handler.lambda_handler
+      Role: !GetAtt GoogleConnectRole.Arn
+      Timeout: 10
+      MemorySize: 256
+      Code:
+        S3Bucket: !Ref CronCodeS3Bucket
+        S3Key: !Ref GoogleConnectCodeS3Key
+      Environment:
+        Variables:
+          STATE_TABLE: !Ref StateTable
+
+  # Public by necessity (your phone's browser opens it); it does nothing
+  # without a valid one-time code.
+  GoogleConnectUrl:
+    Type: AWS::Lambda::Url
+    Properties:
+      TargetFunctionArn: !GetAtt GoogleConnectFunction.Arn
+      AuthType: NONE
+
+  GoogleConnectUrlPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref GoogleConnectFunction
+      Action: lambda:InvokeFunctionUrl
+      Principal: '*'
+      FunctionUrlAuthType: NONE
+
+  GoogleConnectInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref GoogleConnectFunction
+      Action: lambda:InvokeFunction
+      Principal: '*'
+      InvokedViaFunctionUrl: true
 
   RelayVaultPolicy:
     Type: AWS::IAM::Policy
@@ -1831,6 +2004,12 @@ Resources:
 # Outputs
 # ==============================================================================
 Outputs:
+  GoogleConnectUrl:
+    Description: Google sign-in endpoint (Andy sends links to it)
+    Value: !GetAtt GoogleConnectUrl.FunctionUrl
+  AndyWorkloadIdentity:
+    Description: AgentCore workload identity used for Google tokens
+    Value: !Ref AndyWorkloadIdentity
   RuntimeArn:
     Description: AgentCore Runtime ARN (the Signal relay invokes this)
     Value: !GetAtt AgentCoreRuntime.AgentRuntimeArn

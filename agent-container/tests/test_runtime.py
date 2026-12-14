@@ -30,8 +30,9 @@ class FakeMemory:
         self.retrieved.append((user_id, query))
         return list(self.records)
 
-    def persist(self, user_id, session_id, messages, metadata=None):
+    def persist(self, user_id, session_id, messages, metadata=None, extract=True):
         self.persisted.append((user_id, session_id, messages))
+        self.extract_flags = getattr(self, "extract_flags", []) + [extract]
         return self.persist_ok
 
     def recent_turns(self, user_id, session_id, max_turns):

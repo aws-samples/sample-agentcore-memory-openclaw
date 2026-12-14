@@ -66,6 +66,7 @@ CRON_SRC_DIR="${REPO_ROOT}/lambdas/cron"
 RELAY_DIR="${REPO_ROOT}/relay"
 PRIVACY_DIR="${REPO_ROOT}/privacy"
 VAULT_SRC_DIR="${REPO_ROOT}/lambdas/vault"
+CONNECT_SRC_DIR="${REPO_ROOT}/lambdas/google_connect"
 # signal-cli REST API 0.14.10, the linux/arm64 image from the multi-arch index
 # sha256:6b35b3527459..., pinned by its own digest (the relay runs on ARM).
 SIGNAL_IMAGE_SOURCE="${SIGNAL_IMAGE_SOURCE:-docker.io/bbernhard/signal-cli-rest-api@sha256:85abd4a5772c78e05c100b5db69e85a24523f47d4547db8df34ca5e752026495}"
@@ -227,6 +228,29 @@ stage_package_vault() {
   log "Uploaded ${VAULT_CODE_KEY}."
 }
 
+stage_package_google_connect() {
+  # Needs a boto3 newer than the Lambda runtime's (CompleteResourceTokenAuth).
+  local hash build_dir zip_file
+  hash="$(cat "${CONNECT_SRC_DIR}/handler.py" "${CONNECT_SRC_DIR}/requirements.txt" | shasum -a 256 | cut -c1-16)"
+  CONNECT_CODE_KEY="lambda/google-connect/${hash}.zip"
+  if aws s3api head-object --bucket "$ARTIFACT_BUCKET" --key "$CONNECT_CODE_KEY" >/dev/null 2>&1; then
+    log "Google sign-in Lambda unchanged (${CONNECT_CODE_KEY})."
+    return 0
+  fi
+  build_dir="$(mktemp -d)"
+  zip_file="$(mktemp -u).zip"
+  if python3 -m pip install --quiet --target "$build_dir" -r "${CONNECT_SRC_DIR}/requirements.txt" >&2 \
+      && cp "${CONNECT_SRC_DIR}/handler.py" "$build_dir/" \
+      && ( cd "$build_dir" && zip -qr "$zip_file" . -x '*.pyc' -x '*/__pycache__/*' ) \
+      && aws s3 cp "$zip_file" "s3://${ARTIFACT_BUCKET}/${CONNECT_CODE_KEY}" --region "$AWS_REGION" --only-show-errors; then
+    rm -rf "$build_dir" "$zip_file"
+    log "Uploaded ${CONNECT_CODE_KEY}."
+  else
+    rm -rf "$build_dir" "$zip_file"
+    fail "Lambda packaging" "google-connect zip failed."
+  fi
+}
+
 # AgentCore creates the runtime's log group itself; give it the same masking
 # policy as the stack's own log groups.
 protect_runtime_logs() {
@@ -316,6 +340,7 @@ stage_deploy_stack() {
       "CronCodeS3Bucket=${ARTIFACT_BUCKET}" \
       "CronCodeS3Key=${CRON_CODE_KEY}" \
       "VaultCodeS3Key=${VAULT_CODE_KEY}" \
+      "GoogleConnectCodeS3Key=${CONNECT_CODE_KEY}" \
       "RelayImageUri=${RELAY_IMAGE_URI}" \
       "SignalImageUri=${SIGNAL_IMAGE_URI}" \
       "RelayCapacityProvider=${RELAY_CAPACITY_PROVIDER}" \
@@ -331,6 +356,7 @@ main() {
   stage_build_and_push
   stage_package_lambda
   stage_package_vault
+  stage_package_google_connect
   stage_relay_images
   stage_deploy_stack
   protect_runtime_logs

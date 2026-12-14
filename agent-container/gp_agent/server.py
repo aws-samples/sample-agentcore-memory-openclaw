@@ -30,6 +30,7 @@ from .persona import load_base_persona
 from .persona_mode import mode_store_from_env
 from .runtime import AgentRuntime
 from .scheduling import ReminderScheduler
+from .state import StateStore
 
 logger = logging.getLogger("gp_agent.server")
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"))
@@ -53,6 +54,8 @@ def get_runtime() -> AgentRuntime:
             mode_store=mode_store_from_env(),
             timezone_name=timezone_name,
             vault=_vault_client(),
+            google=_google_auth(),
+            state=StateStore.from_env(),
         )
     return _runtime
 
@@ -69,6 +72,25 @@ def _vault_client():
 
     return VaultClient(
         boto3.client("lambda", config=Config(read_timeout=20, retries={"max_attempts": 2})), function
+    )
+
+
+def _google_auth():
+    """Google via AgentCore Identity; ``None`` unless fully configured."""
+    names = ("GOOGLE_PROVIDER", "GOOGLE_WORKLOAD", "GOOGLE_RETURN_URL", "GOOGLE_CONNECT_URL", "STATE_TABLE")
+    if not all(os.environ.get(n) for n in names):
+        return None
+    import boto3
+
+    from .google import GoogleAuth
+
+    return GoogleAuth(
+        boto3.client("bedrock-agentcore"),
+        workload_name=os.environ["GOOGLE_WORKLOAD"],
+        provider_name=os.environ["GOOGLE_PROVIDER"],
+        return_url=os.environ["GOOGLE_RETURN_URL"],
+        connect_url=os.environ["GOOGLE_CONNECT_URL"],
+        state=StateStore.from_env(),
     )
 
 

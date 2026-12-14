@@ -4,7 +4,8 @@
 it. It runs on Amazon Bedrock AgentCore and you talk to it over Signal.
 
 > Status: under construction. Phases 1–3 (core, Strands runtime, Signal
-> relay) and the privacy core (vault, redaction) are done; the web companion, vault and Google connectors are planned; see
+> relay), the privacy core (vault, redaction) and the Google connectors
+> (Gmail, Calendar, Drive) are done; the web companion, vault and Google connectors are planned; see
 > [`docs/general-purpose-plan.md`](docs/general-purpose-plan.md).
 
 ## How it works
@@ -40,6 +41,7 @@ Signal app ──E2EE──▶ Signal relay (Fargate Spot, Phase 3)
 | `lambdas/cron/` | Reminder Lambda (runtime → SQS outbound queue) |
 | `relay/` | Signal relay (Fargate): Signal ↔ runtime, reminder delivery, heartbeat |
 | `privacy/gp_privacy/` | Sensitive-data detection and redact-and-store (shared by relay and runtime) |
+| `lambdas/google_connect/` | Google sign-in endpoint (function URL) for AgentCore Identity |
 | `lambdas/vault/` | Vault Lambdas: `vault-store` (runtime + relay) and `vault-admin` (relay only) |
 | `template.yaml` | CloudFormation: runtime, memory, KMS, settings table, queue, scheduler, alarms, budget |
 | `scripts/deploy.sh` | Build, push and deploy |
@@ -76,7 +78,7 @@ pip install boto3 pytest hypothesis
 (cd agent-container && pytest -q)
 (cd lambdas/cron && pytest -q)
 pip install websockets && (cd relay && pytest -q)
-(cd privacy && pytest -q) && (cd lambdas/vault && pytest -q)
+(cd privacy && pytest -q) && (cd lambdas/vault && pytest -q) && (cd lambdas/google_connect && pytest -q)
 ```
 
 ## Privacy
