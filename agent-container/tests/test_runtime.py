@@ -129,7 +129,7 @@ def test_full_turn_retrieves_loads_history_and_persists_raw_message():
     assert call["message"].startswith("What's my dog's name?")
     assert "America/Los_Angeles" in call["message"]
     assert set(call["tools"]) == {"schedule_reminder", "list_reminders", "cancel_reminder",
-                                  "remember", "search_memories", "forget_memory"}
+                                  "remember", "search_memories", "forget_memory", "vault_items"}
     # The original message (without the time context) is what gets persisted.
     _, session, messages = memory.persisted[0]
     assert session == "s1"
@@ -278,3 +278,58 @@ def test_cron_nothing_due_yields_empty_text():
         {"user_id": "owner", "invocation_type": "cron"}
     )
     assert out["ok"] and out["text"] == "" and out["metadata"]["delivered"] is False
+
+
+class FakeVault:
+    def __init__(self, ok=True):
+        self.ok = ok
+        self.stored = []
+
+    def store(self, user_id, findings):
+        self.stored.extend((user_id, f.kind, f.value) for f in findings)
+        return [f.kind for f in findings] if self.ok else None
+
+    def call(self, op, user_id, **fields):
+        return {"ok": True, "items": [{"label": "ssn", "kind": "ssn", "masked": "••••"}], "has_pin": False}
+
+
+def _vault_runtime(memory, agent, vault):
+    return AgentRuntime(memory=memory, agent=agent, base_persona="P", model_id="m", vault=vault)
+
+
+def test_ssn_never_reaches_model_memory_or_reply():
+    memory, vault = FakeMemory(), FakeVault()
+    agent = FakeAgent(reply="Got it, your SSN 123-45-6789 is safe.", tool_calls=[("vault_items", {})])
+    out = _vault_runtime(memory, agent, vault).handle_invocation(
+        {"user_id": "owner", "message": "My SSN is 123-45-6789, remember it"})
+    sent = agent.chat_calls[0]["message"]
+    assert "123-45-6789" not in sent and "⟦vault:ssn⟧" in sent and "[Privacy:" in sent
+    assert memory.retrieved[0][1] == "My SSN is ⟦vault:ssn⟧, remember it"
+    assert "123-45-6789" not in str(memory.persisted) and "123-45-6789" not in out["text"]
+    assert out["text"] == "Got it, your SSN ⟦vault:ssn⟧ is safe."
+    assert vault.stored == [("owner", "ssn", "123-45-6789")] * 2
+    assert "⟦vault:ssn⟧ (ssn, ••••)" in agent.tool_results[0]
+    assert out["metadata"]["redactions"] == 2
+
+
+def test_vault_down_still_masks():
+    memory = FakeMemory()
+    agent = FakeAgent()
+    _vault_runtime(memory, agent, FakeVault(ok=False)).handle_invocation(
+        {"user_id": "owner", "message": "card 4111 1111 1111 1111"})
+    assert "⟦redacted:card⟧" in agent.chat_calls[0]["message"]
+    assert "4111" not in str(memory.persisted)
+
+
+def test_relay_redactions_are_passed_to_the_model():
+    agent = FakeAgent()
+    _vault_runtime(FakeMemory(), agent, FakeVault()).handle_invocation({
+        "user_id": "owner", "message": "my ssn is ⟦vault:ssn⟧",
+        "redactions": [{"label": "ssn", "kind": "ssn", "stored": True}, {"label": "../x", "kind": "ssn"}]})
+    assert agent.chat_calls[0]["message"].count("⟦vault:ssn⟧") == 2  # in text and in the note
+
+
+def test_cron_text_is_redacted():
+    out = _vault_runtime(FakeMemory(), FakeAgent(reply="Pay card 4111111111111111 today"), FakeVault()).handle_invocation(
+        {"user_id": "owner", "invocation_type": "cron", "task_type": "pay"})
+    assert out["text"] == "Pay card ⟦vault:card⟧ today"

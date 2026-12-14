@@ -13,10 +13,14 @@ class FakeApi:
         self.sent = []
         self.fail_send = False
 
-    def send(self, account, recipient, text):
+    def send(self, account, recipient, text, styled=True):
         if self.fail_send:
             raise SignalApiError("down")
         self.sent.append((recipient, text))
+        return 1700000000000 + len(self.sent)
+
+    def remote_delete(self, account, recipient, timestamp):
+        self.deleted = (recipient, timestamp)
 
     def typing(self, *a):
         pass
@@ -138,3 +142,67 @@ def test_parse_accounts_handles_both_formats():
     assert parse_accounts(["+15550000000"]) == ["+15550000000"]
     assert parse_accounts([{"number": "+15550000000", "aci": "c64e"}]) == ["+15550000000"]
     assert parse_accounts([{"aci": "x"}, 5, None]) == [] and parse_accounts({}) == []
+
+
+
+class FakeVault:
+    def __init__(self, result=None):
+        self.result = result or {"ok": True}
+        self.calls = []
+
+    def call(self, op, user_id, **fields):
+        self.calls.append((op, user_id, fields))
+        return self.result
+
+    def store(self, user_id, findings):
+        self.calls.append(("store", user_id, [f.value for f in findings]))
+        return [f.kind for f in findings]
+
+
+def test_vault_commands_never_reach_andy(caplog, monkeypatch):
+    import relay.main as main_mod
+
+    timers = []
+
+    class FakeTimer:
+        def __init__(self, delay, fn, args):
+            timers.append((delay, fn, args))
+            self.daemon = False
+
+        def start(self):
+            pass
+
+    monkeypatch.setattr(main_mod.threading, "Timer", FakeTimer)
+    relay = _relay()
+    relay.vault_admin = FakeVault({"ok": True, "value": "123-45-6789"})
+    caplog.set_level("INFO")
+    relay.handle_event(_event("/vault reveal SSN 482913"))
+    assert relay.agentcore.calls == []
+    assert relay.vault_admin.calls == [("reveal", "owner", {"label": "ssn", "pin": "482913"})]
+    assert "123-45-6789" in relay.api.sent[0][1] and "deletes itself" in relay.api.sent[0][1]
+    assert "482913" not in caplog.text and "123-45-6789" not in caplog.text
+    # The reveal is deleted after two minutes.
+    delay, fn, args = timers[0]
+    assert delay == 120
+    fn(*args)
+    assert relay.api.deleted == (OWNER, 1700000000001)
+
+
+def test_vault_errors_and_help():
+    relay = _relay()
+    relay.vault_admin = FakeVault({"ok": False, "error": "LOCKED"})
+    relay.handle_event(_event("/vault delete ssn 000000", ts=2))
+    relay.handle_event(_event("/vault", ts=3))
+    assert "locked" in relay.api.sent[0][1] and "/vault list" in relay.api.sent[1][1]
+    assert relay.vault_admin.calls == [("delete", "owner", {"label": "ssn", "pin": "000000"})]
+
+
+def test_sensitive_values_are_vaulted_before_andy_sees_them():
+    relay = _relay(body={"ok": True, "text": "Stored your ⟦vault:ssn⟧."})
+    relay.vault_store = FakeVault()
+    relay.handle_event(_event("my ssn is 123-45-6789"))
+    payload = json.loads(relay.agentcore.calls[0]["payload"])
+    assert payload["message"] == "my ssn is ⟦vault:ssn⟧"
+    assert payload["redactions"] == [{"label": "ssn", "kind": "ssn", "stored": True}]
+    assert relay.vault_store.calls == [("store", "owner", ["123-45-6789"])]
+    assert relay.api.sent[0][1] == "Stored your 🔐ssn."

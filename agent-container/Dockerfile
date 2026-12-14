@@ -34,6 +34,7 @@ RUN pip install --no-cache-dir -r /app/requirements.txt
 COPY agent-container/IDENTITY.md agent-container/SOUL.md agent-container/SOUL_UPGRADED.md \
      agent-container/AGENTS.md agent-container/USER.md agent-container/TOOLS.md /app/
 COPY agent-container/gp_agent /app/gp_agent
+COPY privacy/gp_privacy /app/gp_privacy
 
 # Run as an unprivileged user.
 RUN useradd --system --uid 10001 --no-create-home agent

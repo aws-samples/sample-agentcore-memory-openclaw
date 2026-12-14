@@ -168,36 +168,53 @@ survives container freezes better than Strands' in-loop interrupts would.
 
 ## 6. Vault and redaction
 
-**Vault** for SSN, passport, driver's licence, bank and card numbers, tax and
-medical IDs:
-- **Storage:** DynamoDB, encrypted with a **dedicated KMS key** that only the vault
-  Lambda can use. The agent runtime can't decrypt it.
-- **Getting values in:**
-  - preferred: the web companion's "Add to vault" form, so the value never passes
-    through the model;
-  - in chat: Presidio catches the value and stores it in the vault.
-- **Getting values out:**
-  1. The model calls `vault_request_use(field, purpose)`.
-  2. The bot sends you a web-companion link.
-  3. You do a passkey check.
-  4. The value is shown to you or filled into a form after the model has run. It never
-     goes back into the model's context.
-- **Audit:** CloudTrail logs every use of the KMS key; the vault log records field and
-  purpose only.
+*Built in Phase 4a (Dec 2026). Signal is the only interface; there is no web
+companion.*
 
-**Redaction:** Presidio (MIT) runs inside the container.
-- **Where it runs:**
-  - on incoming messages;
-  - on tool results;
-  - on replies;
-  - always **before `CreateEvent` and logging**.
+**Detection** (`privacy/gp_privacy/detect.py`): regex plus checksum recognizers
+for SSN/ITIN, payment cards (Luhn), bank accounts (with context), IBAN (mod-97),
+passport and driver's licence numbers (with context), passwords/PINs (with
+context; a digit, symbol or quotes required), API keys and private keys.
+One-time codes are masked but never stored. Names, addresses, phone numbers and
+emails are deliberately left alone (Andy needs them). Presidio was dropped: it
+pulls in spaCy for no gain on structured identifiers.
 
-  AgentCore extraction runs a model over everything saved, so an SSN that gets that
-  far ends up in memory records.
-- **Detection:** built-in recognizers cover SSN, passport, driver's licence, bank
-  account, card (with checksum) and IBAN. Use a small spaCy model, and a low
-  confidence threshold for vault fields.
-- **Logs:** never log message bodies. A test enforces this.
+**Where it runs** (fail closed: if the vault is down, values are still masked):
+1. the Signal relay, before anything is forwarded to the runtime;
+2. the runtime, as a backstop on the inbound message, the reply (e.g. a number
+   read off a photo) and reminder text, so nothing raw reaches the model,
+   `CreateEvent`, memory extraction or logs.
+
+**Vault:**
+- DynamoDB `<stack>-vault`; each value is encrypted with a **dedicated KMS
+  key** (encryption context: user id and label). The account itself can manage
+  the key but has no use permissions: only the vault Lambda role can
+  encrypt/decrypt, so even an admin login gets `AccessDenied`.
+- Two functions from one handler (`lambdas/vault/`):
+  - `vault-store` (`store`, `list`): never returns a value. The runtime can
+    call only this one, so model-driven code can put secrets in but never read
+    them.
+  - `vault-admin` (`add`, `list`, `reveal`, `delete`, `set_pin`): callable
+    only by the relay.
+- Placeholders: `⟦vault:ssn⟧`, `⟦vault:card-1111⟧` (last four only for cards,
+  bank accounts and IBANs).
+
+**Access over Signal** (`/vault` commands are handled by the relay and never
+reach the model or memory):
+- `/vault list`, `/vault add <label> <value>`, `/vault reveal <label> <PIN>`,
+  `/vault delete <label> <PIN>`, `/vault pin <new>` / `<old> <new>`.
+- PIN: 6–12 digits, PBKDF2-SHA256 (310k iterations, random salt); 5 wrong
+  PINs lock the vault for an hour.
+- A revealed value is remote-deleted from the chat after 2 minutes.
+
+**Audit:** email on every reveal and on 2+ wrong PINs in 15 minutes
+(CloudWatch metric filters on the vault-admin log); CloudTrail records every
+use of the vault key.
+
+**Logs:** code never logs message bodies or values. As a backstop, every log
+group (including the AgentCore-managed runtime group, set by `deploy.sh`) has a
+CloudWatch Logs data-protection policy masking SSN, ITIN, card, bank account,
+passport, driver's licence and AWS secret keys.
 
 ---
 
@@ -336,7 +353,9 @@ Record this table in `docs/threat-model.md`.
      and an immediate email on Fargate Spot interruption.
    - `scripts/signal-migrate.sh` moved the locally registered account.
    - To do: allowlist the owner's number, verify the safety number.
-4. **Web companion and privacy core.**
+4. **Privacy core** (4a ✅ Dec 2026, Signal-only; see §6). The web companion is
+   dropped; approvals for side-effect tools will happen over Signal in Phase 5.
+   Original list:
    - Cognito and the site.
    - Presidio at every redaction point.
    - Vault and passkey reveal.

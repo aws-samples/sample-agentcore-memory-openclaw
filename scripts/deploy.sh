@@ -64,6 +64,8 @@ TEMPLATE_FILE="${REPO_ROOT}/template.yaml"
 DOCKERFILE="${REPO_ROOT}/agent-container/Dockerfile"
 CRON_SRC_DIR="${REPO_ROOT}/lambdas/cron"
 RELAY_DIR="${REPO_ROOT}/relay"
+PRIVACY_DIR="${REPO_ROOT}/privacy"
+VAULT_SRC_DIR="${REPO_ROOT}/lambdas/vault"
 # signal-cli REST API 0.14.10, the linux/arm64 image from the multi-arch index
 # sha256:6b35b3527459..., pinned by its own digest (the relay runs on ARM).
 SIGNAL_IMAGE_SOURCE="${SIGNAL_IMAGE_SOURCE:-docker.io/bbernhard/signal-cli-rest-api@sha256:85abd4a5772c78e05c100b5db69e85a24523f47d4547db8df34ca5e752026495}"
@@ -184,8 +186,8 @@ stage_build_and_push() {
 stage_relay_images() {
   log "==> [5b/6] Relay images"
   local hash relay_repo="${STACK_NAME}-relay" signal_repo="${STACK_NAME}-signal" signal_tag
-  hash="$(cd "$RELAY_DIR" && find Dockerfile requirements.txt relay -type f -name '*' ! -name '*.pyc' | LC_ALL=C sort \
-    | xargs cat | shasum -a 256 | cut -c1-16)"
+  hash="$(cd "$REPO_ROOT" && find relay/Dockerfile relay/requirements.txt relay/relay privacy/gp_privacy \
+    -type f ! -name '*.pyc' | LC_ALL=C sort | xargs cat | shasum -a 256 | cut -c1-16)"
   RELAY_IMAGE_URI="${REGISTRY}/${relay_repo}:${hash}"
   if ecr_tag_exists "$relay_repo" "$hash"; then
     log "Relay unchanged (${hash})."
@@ -206,6 +208,48 @@ stage_relay_images() {
       && docker push "$SIGNAL_IMAGE_URI" >&2 \
       || fail "Relay images" "could not mirror ${SIGNAL_IMAGE_SOURCE}."
   fi
+}
+
+stage_package_vault() {
+  # No dependencies: the Lambda runtime's boto3 covers KMS and DynamoDB.
+  local hash zip_file
+  hash="$(shasum -a 256 "${VAULT_SRC_DIR}/handler.py" | cut -c1-16)"
+  VAULT_CODE_KEY="lambda/vault/${hash}.zip"
+  if aws s3api head-object --bucket "$ARTIFACT_BUCKET" --key "$VAULT_CODE_KEY" >/dev/null 2>&1; then
+    log "Vault Lambda unchanged (${VAULT_CODE_KEY})."
+    return 0
+  fi
+  zip_file="$(mktemp -u).zip"
+  ( cd "$VAULT_SRC_DIR" && zip -q "$zip_file" handler.py ) \
+    && aws s3 cp "$zip_file" "s3://${ARTIFACT_BUCKET}/${VAULT_CODE_KEY}" --region "$AWS_REGION" --only-show-errors \
+    || { rm -f "$zip_file"; fail "Lambda packaging" "vault zip failed."; }
+  rm -f "$zip_file"
+  log "Uploaded ${VAULT_CODE_KEY}."
+}
+
+# AgentCore creates the runtime's log group itself; give it the same masking
+# policy as the stack's own log groups.
+protect_runtime_logs() {
+  local runtime_id group
+  runtime_id="$(aws cloudformation describe-stacks --stack-name "$STACK_NAME" --region "$AWS_REGION" \
+    --query "Stacks[0].Outputs[?OutputKey=='RuntimeArn'].OutputValue" --output text | sed 's#.*/##')"
+  group="/aws/bedrock-agentcore/runtimes/${runtime_id}-DEFAULT"
+  python3 - "$TEMPLATE_FILE" > "${TMPDIR:-/tmp}/gp-agent-dp.json" <<'PY'
+import json, sys
+ids = ["Ssn-US", "CreditCardNumber", "BankAccountNumber-US", "PassportNumber-US",
+       "DriversLicense-US", "AwsSecretKey", "IndividualTaxIdentificationNumber-US"]
+arns = [f"arn:aws:dataprotection::aws:data-identifier/{i}" for i in ids]
+print(json.dumps({"Name": "gp-agent-sensitive-data", "Version": "2021-06-01", "Statement": [
+    {"Sid": "audit", "DataIdentifier": arns, "Operation": {"Audit": {"FindingsDestination": {}}}},
+    {"Sid": "mask", "DataIdentifier": arns, "Operation": {"Deidentify": {"MaskConfig": {}}}}]}))
+PY
+  if aws logs describe-log-groups --log-group-name-prefix "$group" --region "$AWS_REGION" \
+       --query 'logGroups[0].logGroupName' --output text 2>/dev/null | grep -q "$group"; then
+    aws logs put-data-protection-policy --log-group-identifier "$group" --region "$AWS_REGION" \
+      --policy-document "file://${TMPDIR:-/tmp}/gp-agent-dp.json" >/dev/null \
+      || log "WARNING: could not set the masking policy on ${group}."
+  fi
+  rm -f "${TMPDIR:-/tmp}/gp-agent-dp.json"
 }
 
 stage_package_lambda() {
@@ -271,6 +315,7 @@ stage_deploy_stack() {
       "ContainerImageUri=${IMAGE_URI}" \
       "CronCodeS3Bucket=${ARTIFACT_BUCKET}" \
       "CronCodeS3Key=${CRON_CODE_KEY}" \
+      "VaultCodeS3Key=${VAULT_CODE_KEY}" \
       "RelayImageUri=${RELAY_IMAGE_URI}" \
       "SignalImageUri=${SIGNAL_IMAGE_URI}" \
       "RelayCapacityProvider=${RELAY_CAPACITY_PROVIDER}" \
@@ -285,8 +330,10 @@ main() {
   stage_ecr_repository
   stage_build_and_push
   stage_package_lambda
+  stage_package_vault
   stage_relay_images
   stage_deploy_stack
+  protect_runtime_logs
   log "Done. Stack outputs:"
   aws cloudformation describe-stacks --stack-name "$STACK_NAME" --region "$AWS_REGION" \
     --query 'Stacks[0].Outputs[].[OutputKey,OutputValue]' --output table >&2

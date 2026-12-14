@@ -52,8 +52,24 @@ def get_runtime() -> AgentRuntime:
             upgraded_persona=load_base_persona(upgraded=True),
             mode_store=mode_store_from_env(),
             timezone_name=timezone_name,
+            vault=_vault_client(),
         )
     return _runtime
+
+
+def _vault_client():
+    """The store-only vault (``VAULT_STORE_FUNCTION``); ``None`` when unset."""
+    function = os.environ.get("VAULT_STORE_FUNCTION")
+    if not function:
+        return None
+    import boto3
+    from botocore.config import Config
+
+    from gp_privacy.vault import VaultClient
+
+    return VaultClient(
+        boto3.client("lambda", config=Config(read_timeout=20, retries={"max_attempts": 2})), function
+    )
 
 
 class RuntimeHandler(BaseHTTPRequestHandler):

@@ -24,6 +24,7 @@ Phase 4 adds Presidio redaction of the inbound message and of the reply before
 from __future__ import annotations
 
 import logging
+import re
 import uuid
 from datetime import datetime
 from typing import Any, Optional, Protocol
@@ -42,6 +43,7 @@ from .persona_mode import (
 )
 from .scheduling import ReminderScheduler, build_cron_nudge_prompt, interpret_cron_response
 from .tools import Permissions, TurnContext, build_tools
+from gp_privacy.vault import Redaction, VaultClient, privacy_note, redact_and_store
 
 logger = logging.getLogger("gp_agent.runtime")
 
@@ -93,6 +95,7 @@ class AgentRuntime:
         mode_store: Optional[ModeStore] = None,
         timezone_name: str = DEFAULT_TIMEZONE,
         history_turns: int = HISTORY_TURNS,
+        vault: Optional[VaultClient] = None,
     ) -> None:
         self._memory = memory
         self._agent = agent
@@ -105,6 +108,7 @@ class AgentRuntime:
         self._mode_store: ModeStore = mode_store or InMemoryModeStore()
         self._tz = ZoneInfo(timezone_name)
         self._history_turns = history_turns
+        self._vault = vault
 
     def handle_invocation(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Run one turn and return a response envelope.
@@ -124,7 +128,12 @@ class AgentRuntime:
             logger.warning("Rejecting invocation: malformed user_id")
             return error_envelope("INVALID_USER_ID", "A valid user_id is required.")
 
-        message = str(payload.get("message", ""))
+        # Privacy first: sensitive values go to the vault and are replaced with
+        # placeholders before the message is used for anything (retrieval,
+        # the model, memory, logs). The relay already does this; this is the
+        # backstop for every other path.
+        message, redactions = redact_and_store(str(payload.get("message", "")), user_id, self._vault)
+        redactions = _relay_redactions(payload) + redactions
         session_id = str(payload.get("session_id") or uuid.uuid4().hex)
         images = payload.get("images") if isinstance(payload.get("images"), list) else []
         invocation_type = str(payload.get("invocation_type", "")).strip().lower()
@@ -166,12 +175,13 @@ class AgentRuntime:
                     memory=self._memory,
                     scheduler=self._scheduler,
                     search=lambda query: self._memory.retrieve(user_id, query),
+                    vault=self._vault,
                 )
                 history = self._memory.recent_turns(user_id, session_id, self._history_turns)
                 response_text = self._agent.chat(
                     system_prompt=system_prompt,
                     history=history,
-                    message=message + mode_note + now_hint(now),
+                    message=message + mode_note + privacy_note(redactions) + now_hint(now),
                     images=images,
                     tools=build_tools(ctx),
                 )
@@ -182,7 +192,7 @@ class AgentRuntime:
         if is_cron:
             # Synthetic cron turns are never persisted, so they can't pollute
             # long-term memory extraction.
-            text = interpret_cron_response(response_text)
+            text, _ = redact_and_store(interpret_cron_response(response_text), user_id, self._vault)
             return {
                 "ok": True,
                 "text": text,
@@ -199,6 +209,8 @@ class AgentRuntime:
 
         if ctx and ctx.actions:
             logger.info("Tool actions this turn: %s", ",".join(ctx.actions))
+        # Backstop on the reply too (e.g. the model read a number off a photo).
+        response_text, reply_redactions = redact_and_store(response_text, user_id, self._vault)
 
         # Not persisted: a mode-switch turn (so extraction never stores "Andy
         # was upgraded" as a fact) and a turn that deleted memories (so
@@ -226,5 +238,18 @@ class AgentRuntime:
                 "schedules_created": ctx.count("schedule") if ctx else 0,
                 "tool_actions": list(ctx.actions) if ctx else [],
                 "persona_mode": mode.value,
+                "redactions": len(redactions) + len(reply_redactions),
             },
         }
+
+
+def _relay_redactions(payload: dict[str, Any]) -> list[Redaction]:
+    """Redactions the relay already made (labels only, validated)."""
+    out = []
+    for item in payload.get("redactions") or []:
+        if not isinstance(item, dict):
+            continue
+        label, kind = str(item.get("label", "")), str(item.get("kind", ""))
+        if re.fullmatch(r"[a-z0-9_-]{1,40}", label) and re.fullmatch(r"[a-z_]{1,40}", kind):
+            out.append(Redaction(label, kind, bool(item.get("stored"))))
+    return out[:20]

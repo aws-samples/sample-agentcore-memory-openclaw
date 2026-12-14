@@ -28,6 +28,10 @@ remember something; just carry on. You rarely need these:
   you to forget something. Pass every matching id at once (the same fact is
   often stored several times in different words), then confirm.
 
+## Vault
+
+- `vault_items()`: labels and kinds of what's in the user's vault (never values).
+
 If a tool says "Not allowed", don't retry; ask the user to confirm in their own
 words.
 

@@ -75,12 +75,21 @@ class SignalApi:
         _, body = self._request("GET", "/v1/accounts")
         return parse_accounts(json.loads(body or b"[]"))
 
-    def send(self, account: str, recipient: str, text: str) -> None:
-        self._request(
-            "POST",
-            "/v2/send",
-            {"number": account, "recipients": [recipient], "message": text, "text_mode": "styled"},
-        )
+    def send(self, account: str, recipient: str, text: str, *, styled: bool = True) -> Optional[int]:
+        """Send a message; returns its Signal timestamp (needed to delete it)."""
+        body: dict[str, Any] = {"number": account, "recipients": [recipient], "message": text}
+        if styled:
+            body["text_mode"] = "styled"
+        _, raw = self._request("POST", "/v2/send", body)
+        try:
+            return int(json.loads(raw or b"{}").get("timestamp"))
+        except (ValueError, TypeError, AttributeError):
+            return None
+
+    def remote_delete(self, account: str, recipient: str, timestamp: int) -> None:
+        """Delete a message the bot sent, for everyone in the chat."""
+        self._request("DELETE", f"/v1/remote-delete/{quote(account)}",
+                      {"recipient": recipient, "timestamp": timestamp})
 
     def typing(self, account: str, recipient: str) -> None:
         try:

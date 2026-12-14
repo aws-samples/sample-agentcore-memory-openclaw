@@ -70,6 +70,7 @@ class TurnContext:
     memory: Any
     scheduler: Optional[ReminderScheduler]
     search: Callable[[str], list[MemoryContextRecord]]
+    vault: Any = None  # gp_privacy.vault.VaultClient (store/list only)
     actions: list[str] = field(default_factory=list)  # audit trail for metadata/logs
 
     def count(self, action: str) -> int:
@@ -196,4 +197,18 @@ def build_tools(ctx: TurnContext) -> list[Any]:
             f" {missed} id(s) were not found." if missed else ""
         )
 
-    return [schedule_reminder, list_reminders, cancel_reminder, remember, search_memories, forget_memory]
+    @tool
+    def vault_items() -> str:
+        """List what is in the user's encrypted vault: labels and kinds only (card
+        and bank labels end in the last four digits). You can never see values."""
+        if ctx.vault is None:
+            return "The vault is not configured."
+        result = ctx.vault.call("list", ctx.user_id)
+        if not result.get("ok"):
+            return "The vault is unavailable right now."
+        items = result.get("items") or []
+        lines = [f"- ⟦vault:{i['label']}⟧ ({i['kind']}, {i['masked']})" for i in items]
+        pin = "PIN set" if result.get("has_pin") else "no PIN yet (/vault pin <6+ digits>)"
+        return ("\n".join(lines) or "The vault is empty.") + f"\nVault {pin}."
+
+    return [schedule_reminder, list_reminders, cancel_reminder, remember, search_memories, forget_memory, vault_items]

@@ -87,3 +87,26 @@ def test_payload_and_reply_text():
 
 def test_styled_text_turns_headings_bold():
     assert to_signal_styled("## Plan\n- a\n**b**") == "**Plan**\n- a\n**b**"
+
+
+
+def test_parse_vault_commands():
+    from relay.core import parse_vault_command as p
+
+    assert p("hello /vault") is None and p("/vaulted") is None
+    assert p("/vault").op == "help" and p("/VAULT nonsense").op == "help"
+    assert p("/vault list").op == "list"
+    assert p("/vault reveal SSN 123456").fields == {"label": "ssn", "pin": "123456"}
+    assert p("/vault delete card-1111 123456").op == "delete"
+    assert p("/vault pin 123456").fields == {"new_pin": "123456"}
+    assert p("/vault pin 123456 654321").fields == {"old_pin": "123456", "new_pin": "654321"}
+    assert p("/vault add wifi my pass phrase!").fields == {"label": "wifi", "value": "my pass phrase!"}
+    assert p("/vault reveal ssn").op == "help"  # missing PIN
+
+
+def test_format_vault_list():
+    from relay.core import VaultCommand, format_vault_reply
+
+    text = format_vault_reply(VaultCommand("list"), {"ok": True, "has_pin": False, "items": [
+        {"label": "card-1111", "kind": "card", "masked": "••••1111"}]})
+    assert "card-1111 (card) ••••1111" in text and "No PIN yet" in text

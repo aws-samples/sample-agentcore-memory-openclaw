@@ -87,6 +87,11 @@ Parameters:
     AllowedValues: [1, 3, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400]
     Description: CloudWatch log retention in days.
 
+  VaultCodeS3Key:
+    Type: String
+    MinLength: 1
+    Description: S3 key of the vault Lambda zip (set by scripts/deploy.sh).
+
   RelayImageUri:
     Type: String
     MinLength: 1
@@ -823,6 +828,7 @@ Resources:
       EnvironmentVariables:
         MODEL_ID: !Ref ModelId
         USER_TIMEZONE: !Ref UserTimezone
+        VAULT_STORE_FUNCTION: !Sub '${AWS::StackName}-vault-store'
         MEMORY_ID: !GetAtt AgentCoreMemory.MemoryId
         USER_SETTINGS_TABLE: !Ref UserSettingsTable
         AWS_REGION: !Ref AWS::Region
@@ -902,12 +908,356 @@ Resources:
     Properties:
       LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-cron'
       RetentionInDays: !Ref LogRetentionDays
+      # Backstop: CloudWatch masks these if they ever reach a log line.
+      DataProtectionPolicy:
+        Name: gp-agent-sensitive-data
+        Version: '2021-06-01'
+        Statement:
+          - Sid: audit
+            DataIdentifier:
+              - arn:aws:dataprotection::aws:data-identifier/Ssn-US
+              - arn:aws:dataprotection::aws:data-identifier/CreditCardNumber
+              - arn:aws:dataprotection::aws:data-identifier/BankAccountNumber-US
+              - arn:aws:dataprotection::aws:data-identifier/PassportNumber-US
+              - arn:aws:dataprotection::aws:data-identifier/DriversLicense-US
+              - arn:aws:dataprotection::aws:data-identifier/AwsSecretKey
+              - arn:aws:dataprotection::aws:data-identifier/IndividualTaxIdentificationNumber-US
+            Operation:
+              Audit:
+                FindingsDestination: {}
+          - Sid: mask
+            DataIdentifier:
+              - arn:aws:dataprotection::aws:data-identifier/Ssn-US
+              - arn:aws:dataprotection::aws:data-identifier/CreditCardNumber
+              - arn:aws:dataprotection::aws:data-identifier/BankAccountNumber-US
+              - arn:aws:dataprotection::aws:data-identifier/PassportNumber-US
+              - arn:aws:dataprotection::aws:data-identifier/DriversLicense-US
+              - arn:aws:dataprotection::aws:data-identifier/AwsSecretKey
+              - arn:aws:dataprotection::aws:data-identifier/IndividualTaxIdentificationNumber-US
+            Operation:
+              Deidentify:
+                MaskConfig: {}
 
   RuntimeLogGroup:
     Type: AWS::Logs::LogGroup
     Properties:
       LogGroupName: !Sub '/aws/bedrock-agentcore/${AWS::StackName}-runtime'
       RetentionInDays: !Ref LogRetentionDays
+      # Backstop: CloudWatch masks these if they ever reach a log line.
+      DataProtectionPolicy:
+        Name: gp-agent-sensitive-data
+        Version: '2021-06-01'
+        Statement:
+          - Sid: audit
+            DataIdentifier:
+              - arn:aws:dataprotection::aws:data-identifier/Ssn-US
+              - arn:aws:dataprotection::aws:data-identifier/CreditCardNumber
+              - arn:aws:dataprotection::aws:data-identifier/BankAccountNumber-US
+              - arn:aws:dataprotection::aws:data-identifier/PassportNumber-US
+              - arn:aws:dataprotection::aws:data-identifier/DriversLicense-US
+              - arn:aws:dataprotection::aws:data-identifier/AwsSecretKey
+              - arn:aws:dataprotection::aws:data-identifier/IndividualTaxIdentificationNumber-US
+            Operation:
+              Audit:
+                FindingsDestination: {}
+          - Sid: mask
+            DataIdentifier:
+              - arn:aws:dataprotection::aws:data-identifier/Ssn-US
+              - arn:aws:dataprotection::aws:data-identifier/CreditCardNumber
+              - arn:aws:dataprotection::aws:data-identifier/BankAccountNumber-US
+              - arn:aws:dataprotection::aws:data-identifier/PassportNumber-US
+              - arn:aws:dataprotection::aws:data-identifier/DriversLicense-US
+              - arn:aws:dataprotection::aws:data-identifier/AwsSecretKey
+              - arn:aws:dataprotection::aws:data-identifier/IndividualTaxIdentificationNumber-US
+            Operation:
+              Deidentify:
+                MaskConfig: {}
+
+  # ----------------------------------------------------------------------------
+  # Vault: sensitive values (SSN, cards, passwords...), encrypted with their own
+  # key. vault-store (store/list, never returns values) is callable by the
+  # runtime and the relay; vault-admin (reveal/delete/PIN) by the relay only.
+  # ----------------------------------------------------------------------------
+  VaultKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: !Sub 'gp-agent (${AWS::StackName}) vault key: only the vault Lambdas encrypt/decrypt'
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          # The account can manage the key (and so never lose it) but has no
+          # use permissions: nobody but the vault role can decrypt, and any
+          # change to this policy is recorded in CloudTrail.
+          - Sid: AccountAdministrationOnly
+            Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:aws:iam::${AWS::AccountId}:root'
+            Action:
+              - kms:Create*
+              - kms:Describe*
+              - kms:Enable*
+              - kms:List*
+              - kms:Put*
+              - kms:Update*
+              - kms:Revoke*
+              - kms:Disable*
+              - kms:Get*
+              - kms:Delete*
+              - kms:TagResource
+              - kms:UntagResource
+              - kms:ScheduleKeyDeletion
+              - kms:CancelKeyDeletion
+              - kms:RotateKeyOnDemand
+            Resource: '*'
+          - Sid: VaultLambdasOnly
+            Effect: Allow
+            Principal:
+              AWS: !GetAtt VaultLambdaRole.Arn
+            Action: [kms:Encrypt, kms:Decrypt, kms:DescribeKey]
+            Resource: '*'
+
+  VaultKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub 'alias/${AWS::StackName}-vault-key'
+      TargetKeyId: !Ref VaultKey
+
+  VaultTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub '${AWS::StackName}-vault'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: user_id, AttributeType: S}
+        - {AttributeName: item, AttributeType: S}
+      KeySchema:
+        - {AttributeName: user_id, KeyType: HASH}
+        - {AttributeName: item, KeyType: RANGE}
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+        KMSMasterKeyId: !Ref EncryptionKey
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+
+  VaultLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${AWS::StackName}-vault-lambda-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: VaultAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:DeleteItem, dynamodb:Query]
+                Resource: !Sub 'arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${AWS::StackName}-vault'
+              # The table's at-rest encryption uses the stack key.
+              - Effect: Allow
+                Action: [kms:Decrypt, kms:GenerateDataKey, kms:DescribeKey]
+                Resource: !Sub 'arn:aws:kms:${AWS::Region}:${AWS::AccountId}:key/*'
+                Condition:
+                  ForAnyValue:StringLike:
+                    kms:ResourceAliases: !Sub 'alias/${AWS::StackName}-encryption-key'
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${AWS::StackName}-vault-*'
+
+  VaultStoreLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-vault-store'
+      RetentionInDays: !Ref LogRetentionDays
+      # Backstop: CloudWatch masks these if they ever reach a log line.
+      DataProtectionPolicy:
+        Name: gp-agent-sensitive-data
+        Version: '2021-06-01'
+        Statement:
+          - Sid: audit
+            DataIdentifier:
+              - arn:aws:dataprotection::aws:data-identifier/Ssn-US
+              - arn:aws:dataprotection::aws:data-identifier/CreditCardNumber
+              - arn:aws:dataprotection::aws:data-identifier/BankAccountNumber-US
+              - arn:aws:dataprotection::aws:data-identifier/PassportNumber-US
+              - arn:aws:dataprotection::aws:data-identifier/DriversLicense-US
+              - arn:aws:dataprotection::aws:data-identifier/AwsSecretKey
+              - arn:aws:dataprotection::aws:data-identifier/IndividualTaxIdentificationNumber-US
+            Operation:
+              Audit:
+                FindingsDestination: {}
+          - Sid: mask
+            DataIdentifier:
+              - arn:aws:dataprotection::aws:data-identifier/Ssn-US
+              - arn:aws:dataprotection::aws:data-identifier/CreditCardNumber
+              - arn:aws:dataprotection::aws:data-identifier/BankAccountNumber-US
+              - arn:aws:dataprotection::aws:data-identifier/PassportNumber-US
+              - arn:aws:dataprotection::aws:data-identifier/DriversLicense-US
+              - arn:aws:dataprotection::aws:data-identifier/AwsSecretKey
+              - arn:aws:dataprotection::aws:data-identifier/IndividualTaxIdentificationNumber-US
+            Operation:
+              Deidentify:
+                MaskConfig: {}
+
+  VaultAdminLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-vault-admin'
+      RetentionInDays: !Ref LogRetentionDays
+      # Backstop: CloudWatch masks these if they ever reach a log line.
+      DataProtectionPolicy:
+        Name: gp-agent-sensitive-data
+        Version: '2021-06-01'
+        Statement:
+          - Sid: audit
+            DataIdentifier:
+              - arn:aws:dataprotection::aws:data-identifier/Ssn-US
+              - arn:aws:dataprotection::aws:data-identifier/CreditCardNumber
+              - arn:aws:dataprotection::aws:data-identifier/BankAccountNumber-US
+              - arn:aws:dataprotection::aws:data-identifier/PassportNumber-US
+              - arn:aws:dataprotection::aws:data-identifier/DriversLicense-US
+              - arn:aws:dataprotection::aws:data-identifier/AwsSecretKey
+              - arn:aws:dataprotection::aws:data-identifier/IndividualTaxIdentificationNumber-US
+            Operation:
+              Audit:
+                FindingsDestination: {}
+          - Sid: mask
+            DataIdentifier:
+              - arn:aws:dataprotection::aws:data-identifier/Ssn-US
+              - arn:aws:dataprotection::aws:data-identifier/CreditCardNumber
+              - arn:aws:dataprotection::aws:data-identifier/BankAccountNumber-US
+              - arn:aws:dataprotection::aws:data-identifier/PassportNumber-US
+              - arn:aws:dataprotection::aws:data-identifier/DriversLicense-US
+              - arn:aws:dataprotection::aws:data-identifier/AwsSecretKey
+              - arn:aws:dataprotection::aws:data-identifier/IndividualTaxIdentificationNumber-US
+            Operation:
+              Deidentify:
+                MaskConfig: {}
+
+  VaultStoreFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: VaultStoreLogGroup
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-vault-store'
+      Description: Stores sensitive values and lists labels; never returns a value
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: handler.lambda_handler
+      Role: !GetAtt VaultLambdaRole.Arn
+      Timeout: 15
+      MemorySize: 256
+      Code:
+        S3Bucket: !Ref CronCodeS3Bucket
+        S3Key: !Ref VaultCodeS3Key
+      Environment:
+        Variables:
+          ALLOWED_OPS: store,list
+          VAULT_TABLE: !Ref VaultTable
+          VAULT_KEY_ID: !GetAtt VaultKey.Arn
+
+  VaultAdminFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: VaultAdminLogGroup
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-vault-admin'
+      Description: Reveal / delete / PIN for /vault commands (Signal relay only)
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: handler.lambda_handler
+      Role: !GetAtt VaultLambdaRole.Arn
+      Timeout: 15
+      # PBKDF2 for the PIN is CPU-bound; more memory means more CPU.
+      MemorySize: 1024
+      Code:
+        S3Bucket: !Ref CronCodeS3Bucket
+        S3Key: !Ref VaultCodeS3Key
+      Environment:
+        Variables:
+          ALLOWED_OPS: add,list,reveal,delete,set_pin
+          VAULT_TABLE: !Ref VaultTable
+          VAULT_KEY_ID: !GetAtt VaultKey.Arn
+
+  RuntimeVaultStorePolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: VaultStoreOnly
+      Roles: [!Ref RuntimeExecutionRole]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: lambda:InvokeFunction
+            Resource: !GetAtt VaultStoreFunction.Arn
+
+  RelayVaultPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: VaultStoreAndAdmin
+      Roles: [!Ref RelayTaskRole]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: lambda:InvokeFunction
+            Resource: [!GetAtt VaultStoreFunction.Arn, !GetAtt VaultAdminFunction.Arn]
+
+  VaultRevealMetricFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref VaultAdminLogGroup
+      FilterPattern: '"VAULT_REVEAL"'
+      MetricTransformations:
+        - {MetricNamespace: GpAgent/Vault, MetricName: Reveals, MetricValue: '1', DefaultValue: 0}
+
+  VaultPinFailureMetricFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref VaultAdminLogGroup
+      FilterPattern: '"VAULT_PIN_FAILURE"'
+      MetricTransformations:
+        - {MetricNamespace: GpAgent/Vault, MetricName: PinFailures, MetricValue: '1', DefaultValue: 0}
+
+  # An email every time a vault value is revealed: if it wasn't you, act.
+  VaultRevealAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${AWS::StackName}-vault-reveal'
+      AlarmDescription: A vault value was revealed over Signal. If this wasn't you, change your vault PIN and check your Signal account.
+      Namespace: GpAgent/Vault
+      MetricName: Reveals
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+
+  VaultPinFailureAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${AWS::StackName}-vault-pin-failures'
+      AlarmDescription: Two or more wrong vault PINs within 15 minutes (5 lock the vault for an hour).
+      Namespace: GpAgent/Vault
+      MetricName: PinFailures
+      Statistic: Sum
+      Period: 900
+      EvaluationPeriods: 1
+      Threshold: 2
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
 
   # ----------------------------------------------------------------------------
   # Signal relay: one Fargate (Spot) task, no inbound ports
@@ -1085,6 +1435,35 @@ Resources:
       LogGroupName: !Sub '/aws/ecs/${AWS::StackName}-relay'
       RetentionInDays: !Ref LogRetentionDays
       KmsKeyId: !GetAtt EncryptionKey.Arn
+      # Backstop: CloudWatch masks these if they ever reach a log line.
+      DataProtectionPolicy:
+        Name: gp-agent-sensitive-data
+        Version: '2021-06-01'
+        Statement:
+          - Sid: audit
+            DataIdentifier:
+              - arn:aws:dataprotection::aws:data-identifier/Ssn-US
+              - arn:aws:dataprotection::aws:data-identifier/CreditCardNumber
+              - arn:aws:dataprotection::aws:data-identifier/BankAccountNumber-US
+              - arn:aws:dataprotection::aws:data-identifier/PassportNumber-US
+              - arn:aws:dataprotection::aws:data-identifier/DriversLicense-US
+              - arn:aws:dataprotection::aws:data-identifier/AwsSecretKey
+              - arn:aws:dataprotection::aws:data-identifier/IndividualTaxIdentificationNumber-US
+            Operation:
+              Audit:
+                FindingsDestination: {}
+          - Sid: mask
+            DataIdentifier:
+              - arn:aws:dataprotection::aws:data-identifier/Ssn-US
+              - arn:aws:dataprotection::aws:data-identifier/CreditCardNumber
+              - arn:aws:dataprotection::aws:data-identifier/BankAccountNumber-US
+              - arn:aws:dataprotection::aws:data-identifier/PassportNumber-US
+              - arn:aws:dataprotection::aws:data-identifier/DriversLicense-US
+              - arn:aws:dataprotection::aws:data-identifier/AwsSecretKey
+              - arn:aws:dataprotection::aws:data-identifier/IndividualTaxIdentificationNumber-US
+            Operation:
+              Deidentify:
+                MaskConfig: {}
 
   RelayExecutionRole:
     Type: AWS::IAM::Role
@@ -1160,7 +1539,7 @@ Resources:
       Family: !Sub '${AWS::StackName}-relay'
       RequiresCompatibilities: [FARGATE]
       NetworkMode: awsvpc
-      Cpu: '512'
+      Cpu: '256'
       Memory: '1024'
       RuntimePlatform:
         CpuArchitecture: ARM64
@@ -1233,6 +1612,8 @@ Resources:
             - {Name: ALLOWLIST_PARAMETER, Value: !Sub '/${AWS::StackName}/signal/allowlist'}
             - {Name: USER_TIMEZONE, Value: !Ref UserTimezone}
             - {Name: SIGNAL_API_URL, Value: 'http://127.0.0.1:8080'}
+            - {Name: VAULT_STORE_FUNCTION, Value: !Ref VaultStoreFunction}
+            - {Name: VAULT_ADMIN_FUNCTION, Value: !Ref VaultAdminFunction}
           LogConfiguration:
             LogDriver: awslogs
             Options:

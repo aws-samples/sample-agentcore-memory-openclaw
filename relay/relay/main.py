@@ -20,6 +20,7 @@ import json
 import logging
 import os
 import queue
+import re
 import signal
 import sys
 import threading
@@ -27,12 +28,17 @@ import time
 from collections import deque
 from typing import Any, Callable, Optional
 
+from gp_privacy.vault import VaultClient, redact_and_store
+
 from .core import (
+    REVEAL_DELETE_SECONDS,
     Allowlist,
     InboundMessage,
     build_payload,
+    format_vault_reply,
     local_now,
     parse_envelope,
+    parse_vault_command,
     reply_text,
     sender_key,
     session_id_for,
@@ -64,6 +70,8 @@ class Relay:
         timezone_name: str,
         account: Optional[str] = None,
         profile_name: str = "Andy",
+        vault_store: Optional[VaultClient] = None,
+        vault_admin: Optional[VaultClient] = None,
     ) -> None:
         self.api = signal_api
         self.agentcore = agentcore
@@ -76,6 +84,8 @@ class Relay:
         self.timezone_name = timezone_name
         self.account = account
         self.profile_name = profile_name
+        self.vault_store = vault_store
+        self.vault_admin = vault_admin
         self.allowlist = Allowlist()
         self._allowlist_loaded = False
         self.inbound: "queue.Queue[dict[str, Any]]" = queue.Queue(maxsize=200)
@@ -157,8 +167,36 @@ class Relay:
         if key in self._recent:
             return
         self._recent.append(key)
+        command = parse_vault_command(message.text)
+        if command is not None:
+            self.handle_vault_command(message, command)
+            return
         self.api.typing(self.account, message.reply_to)
         self.send(message.reply_to, self.answer(message))
+
+    def handle_vault_command(self, message: InboundMessage, command: Any) -> None:
+        """/vault commands go straight to the vault: never to Andy or memory."""
+        result: dict[str, Any] = {}
+        if command.op != "help":
+            if self.vault_admin is None:
+                result = {"ok": False, "error": "VAULT_UNAVAILABLE"}
+            else:
+                result = self.vault_admin.call(command.op, message.user_id, **command.fields)
+        logger.info("Vault command op=%s ok=%s error=%s", command.op, result.get("ok"), result.get("error"))
+        # Plain text: a revealed value must not be mangled by text styles.
+        timestamp = self.api.send(self.account, message.reply_to, format_vault_reply(command, result), styled=False)
+        if command.op == "reveal" and result.get("ok") and timestamp:
+            timer = threading.Timer(
+                REVEAL_DELETE_SECONDS, self._delete_quietly, args=(message.reply_to, timestamp)
+            )
+            timer.daemon = True
+            timer.start()
+
+    def _delete_quietly(self, recipient: str, timestamp: int) -> None:
+        try:
+            self.api.remote_delete(self.account, recipient, timestamp)
+        except SignalApiError as exc:
+            logger.warning("Could not delete a revealed value: %s", exc)
 
     def answer(self, message: InboundMessage) -> str:
         images = []
@@ -172,7 +210,12 @@ class Relay:
         if not message.text.strip() and not images:
             return "I can only read text and images (JPEG, PNG, GIF, WebP) for now."
         session_id = session_id_for(message.user_id, local_now(self.timezone_name))
+        # Sensitive values go to the vault before anything leaves the relay.
+        text, redactions = redact_and_store(message.text, message.user_id, self.vault_store)
         payload = build_payload(message, session_id, images)
+        payload["message"] = text
+        if redactions:
+            payload["redactions"] = [r.to_dict() for r in redactions]
         started = time.monotonic()
         try:
             response = self.agentcore.invoke_agent_runtime(
@@ -195,6 +238,9 @@ class Relay:
     def send(self, recipient: str, text: str) -> None:
         if not text:
             return
+        # Placeholders are for Andy; on your phone they read better as a lock.
+        text = re.sub(r"⟦vault:([a-z0-9_-]+)⟧", r"🔐\1", text)
+        text = re.sub(r"⟦redacted:([a-z0-9_-]+)⟧", r"[hidden \1]", text)
         self.api.send(self.account, recipient, to_signal_styled(text))
 
     # -- outbound (reminders) -----------------------------------------------------
@@ -313,6 +359,11 @@ def main() -> None:
         timezone_name=os.environ.get("USER_TIMEZONE", "America/Los_Angeles"),
         profile_name=os.environ.get("SIGNAL_PROFILE_NAME", "Andy"),
     )
+    lambda_client = boto3.client("lambda", region_name=region, config=Config(read_timeout=20))
+    if os.environ.get("VAULT_STORE_FUNCTION"):
+        relay.vault_store = VaultClient(lambda_client, os.environ["VAULT_STORE_FUNCTION"])
+    if os.environ.get("VAULT_ADMIN_FUNCTION"):
+        relay.vault_admin = VaultClient(lambda_client, os.environ["VAULT_ADMIN_FUNCTION"])
     signal.signal(signal.SIGTERM, lambda *_: relay.stop.set())
     relay.run()
 
