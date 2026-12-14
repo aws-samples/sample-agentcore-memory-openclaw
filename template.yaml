@@ -1322,13 +1322,18 @@ Resources:
                 Condition:
                   ForAllValues:StringLike:
                     dynamodb:LeadingKeys: ['connect#*']
+              # Scoping this to the workload identity / token vault ARNs was
+              # denied, and AWS doesn't document the resource. It can only
+              # complete sign-in sessions AgentCore created for this account,
+              # and only this role has it.
               - Effect: Allow
                 Action: bedrock-agentcore:CompleteResourceTokenAuth
-                Resource:
-                  - !Sub 'arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:workload-identity-directory/default'
-                  - !Sub 'arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:workload-identity-directory/default/workload-identity/${AWS::StackName}-andy'
-                  - !Sub 'arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:token-vault/default'
-                  - !Sub 'arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:token-vault/default/oauth2credentialprovider/${GoogleProviderName}'
+                Resource: '*'
+              # Completing the sign-in exchanges Google's code for tokens, which
+              # AgentCore does with this caller's access to the client secret.
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Sub 'arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:bedrock-agentcore-identity!default/oauth2/${GoogleProviderName}*'
 
   GoogleConnectFunction:
     Type: AWS::Lambda::Function

@@ -94,6 +94,20 @@ def handle(event: dict[str, Any], table, identity) -> dict[str, Any]:
         item = _load(table, code)
         if item is None:
             return _page(410, *EXPIRED)
+        # Google's side of the link works once; a second tap would only show
+        # its unhelpful "invalid request".
+        try:
+            table.update_item(
+                Key={"pk": item["pk"]}, UpdateExpression="SET started = :t",
+                ConditionExpression="attribute_exists(pk) AND attribute_not_exists(started)",
+                ExpressionAttributeValues={":t": True},
+            )
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                return _page(410, "Link already opened",
+                             "Each sign-in link works once. Ask Andy again for a new one, and open "
+                             "it in Safari or Chrome (not a private tab).")
+            raise
         logger.info("Google sign-in started")
         return {
             "statusCode": 302,
@@ -125,7 +139,8 @@ def handle(event: dict[str, Any], table, identity) -> dict[str, Any]:
                 userIdentifier={"userId": item["user_id"]}, sessionUri=session_id
             )
         except ClientError as exc:
-            logger.error("CompleteResourceTokenAuth failed: %s", exc.response.get("Error", {}).get("Code"))
+            err = exc.response.get("Error", {})
+            logger.error("CompleteResourceTokenAuth failed: %s %s", err.get("Code"), str(err.get("Message", ""))[:500])
             return _page(502, "Couldn't finish", "Google sign-in didn't complete. Ask Andy for a new link.")
         logger.info("Google sign-in completed")
         return _page(200, "Google connected ✅", "You can close this page and go back to Signal.",

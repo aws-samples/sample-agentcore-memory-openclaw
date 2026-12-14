@@ -15,11 +15,12 @@ class Table:
         item = self.items.get(Key["pk"])
         return {"Item": dict(item)} if item else {}
 
-    def update_item(self, Key, ConditionExpression, **_):
+    def update_item(self, Key, ConditionExpression, UpdateExpression, **_):
+        field = UpdateExpression.split()[1]
         item = self.items.get(Key["pk"])
-        if not item or item.get("used"):
+        if not item or item.get(field):
             raise ClientError({"Error": {"Code": "ConditionalCheckFailedException"}}, "UpdateItem")
-        item["used"] = True
+        item[field] = True
 
 
 class Identity:
@@ -51,6 +52,13 @@ def test_full_flow_binds_the_session_to_the_browser():
     # Spent: neither step works again.
     assert handler.handle(_ev("/callback", {"session_id": "urn:s1"}, [cookie]), table, identity)["statusCode"] == 410
     assert handler.handle(_ev("/start", {"n": CODE}), table, identity)["statusCode"] == 410
+
+
+def test_link_opens_once():
+    table, identity = Table(_item()), Identity()
+    assert handler.handle(_ev("/start", {"n": CODE}), table, identity)["statusCode"] == 302
+    again = handler.handle(_ev("/start", {"n": CODE}), table, identity)
+    assert again["statusCode"] == 410 and "works once" in again["body"]
 
 
 def test_callback_without_the_cookie_or_for_another_session_is_refused():

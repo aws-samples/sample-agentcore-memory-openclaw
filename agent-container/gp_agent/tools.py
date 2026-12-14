@@ -84,6 +84,7 @@ class TurnContext:
     # links and the exact email awaiting approval can't be mangled or hidden.
     notices: list[str] = field(default_factory=list)
     _google_token: Optional[str] = None
+    _google_link_sent: bool = False  # one sign-in session per turn
 
     def count(self, action: str) -> int:
         return sum(1 for a in self.actions if a == action)
@@ -239,12 +240,20 @@ def build_tools(ctx: TurnContext) -> list[Any]:
 # Google (Gmail, Calendar, Drive)
 # ---------------------------------------------------------------------------
 CONNECT_NOTICE = (
-    "🔗 To connect your Google account, open this link within 10 minutes and allow access:\n{link}"
+    "🔗 To connect your Google account, open this link within 10 minutes and allow access. "
+    "Tap it once, and finish in the same Safari/Chrome tab (not a private tab):\n{link}"
 )
 
 
 def _google_call(ctx: TurnContext, fn: Callable[[GoogleApi], str]) -> str:
     """Run ``fn`` with this turn's Google token, handling sign-in and errors."""
+    not_connected = (
+        "Google isn't connected (or access expired). A sign-in link has been added "
+        "below your reply automatically; tell the user to open it, then ask again. "
+        "Don't write the link yourself, and don't call other Google tools this turn."
+    )
+    if ctx._google_link_sent:
+        return not_connected
     for attempt in (0, 1):
         try:
             if ctx._google_token is None:
@@ -253,14 +262,9 @@ def _google_call(ctx: TurnContext, fn: Callable[[GoogleApi], str]) -> str:
         except NotConnected as exc:
             if not exc.link:
                 return "Google sign-in isn't available right now."
-            notice = CONNECT_NOTICE.format(link=exc.link)
-            if notice not in ctx.notices:
-                ctx.notices.append(notice)
-            return (
-                "Google isn't connected (or access expired). A sign-in link has been added "
-                "below your reply automatically; tell the user to open it, then ask again. "
-                "Don't write the link yourself."
-            )
+            ctx.notices.append(CONNECT_NOTICE.format(link=exc.link))
+            ctx._google_link_sent = True
+            return not_connected
         except PermissionError:
             ctx._google_token = None  # revoked or expired: sign in again
             continue

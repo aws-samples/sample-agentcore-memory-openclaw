@@ -85,9 +85,15 @@ def _rt(agent, memory=None, auth=None, state=None):
 def test_not_connected_appends_the_link_verbatim():
     agent = FakeAgent(reply="You need to connect Google first.", tool_calls=[("gmail_search", {"query": "is:unread"})])
     out = _rt(agent, auth=FakeAuth(connected=False)).handle_invocation({"user_id": "owner", "message": "any new mail?"})
-    assert out["notices"] == ["🔗 To connect your Google account, open this link within 10 minutes "
-                              "and allow access:\nhttps://connect.example/start?n=abc123"]
+    assert len(out["notices"]) == 1 and out["notices"][0].endswith("\nhttps://connect.example/start?n=abc123")
     assert "Don't write the link yourself" in agent.tool_results[0]
+
+
+def test_one_sign_in_link_per_turn():
+    auth = FakeAuth(connected=False)
+    agent = FakeAgent(tool_calls=[("gmail_search", {"query": "x"}), ("calendar_events", {"start_date": "2026-12-14"})])
+    out = _rt(agent, auth=auth).handle_invocation({"user_id": "owner", "message": "mail and calendar?"})
+    assert auth.calls == 1 and len(out["notices"]) == 1
 
 
 def test_reading_mail_is_untrusted_masked_and_cannot_plant_memories():
