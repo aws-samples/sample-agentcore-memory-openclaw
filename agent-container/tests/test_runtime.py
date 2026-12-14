@@ -2,19 +2,29 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
 import pytest
 
 from gp_agent.identity import is_valid_user_id, resolve_within
 from gp_agent.memory import Confidence, MemoryContextRecord
-from gp_agent.runtime import AgentRuntime
+from gp_agent.runtime import AgentRuntime, now_hint
+from gp_agent.scheduling import Reminder
+
+PACIFIC = ZoneInfo("America/Los_Angeles")
 
 
 class FakeMemory:
-    def __init__(self, records=None, persist_ok=True):
+    def __init__(self, records=None, persist_ok=True, history=None):
         self.records = records or []
         self.persist_ok = persist_ok
+        self.history = history or []
         self.retrieved = []
         self.persisted = []
+        self.remembered = []
+        self.forgotten = []
+        self.history_calls = []
 
     def retrieve(self, user_id, query, **kwargs):
         self.retrieved.append((user_id, query))
@@ -24,35 +34,66 @@ class FakeMemory:
         self.persisted.append((user_id, session_id, messages))
         return self.persist_ok
 
+    def recent_turns(self, user_id, session_id, max_turns):
+        self.history_calls.append((user_id, session_id, max_turns))
+        return list(self.history)
+
+    def remember(self, user_id, text, *, category, sensitivity="normal"):
+        self.remembered.append((user_id, text, category))
+        return True
+
+    def forget(self, user_id, record_id):
+        self.forgotten.append((user_id, record_id))
+        return True
+
 
 class FakeAgent:
-    def __init__(self, reply="Hello!", raises=False, extracted=None):
+    """Replies with ``reply``; first calls the named tools with the given args."""
+
+    def __init__(self, reply="Hello!", raises=False, tool_calls=None):
         self.reply = reply
         self.raises = raises
-        self.extracted = extracted or []
-        self.process_calls = []
+        self.tool_calls = tool_calls or []
+        self.chat_calls = []
         self.reminder_calls = []
+        self.tool_results = []
 
-    def process(self, *, system_prompt, message, images=None):
-        self.process_calls.append({"system_prompt": system_prompt, "message": message, "images": images})
+    def chat(self, *, system_prompt, history, message, images=None, tools=None):
+        self.chat_calls.append(
+            {"system_prompt": system_prompt, "history": history, "message": message,
+             "images": images, "tools": [t.tool_name for t in tools or []]}
+        )
         if self.raises:
             raise RuntimeError("model down")
+        by_name = {t.tool_name: t for t in tools or []}
+        for name, kwargs in self.tool_calls:
+            self.tool_results.append(by_name[name](**kwargs))
         return self.reply
 
     def compose_reminder(self, *, system_prompt, message):
         self.reminder_calls.append(message)
         return self.reply
 
-    def extract_schedule_directives(self, *, user_message, assistant_reply, now_iso):
-        return list(self.extracted)
-
 
 class FakeScheduler:
-    def __init__(self):
-        self.created = []
+    timezone_name = "America/Los_Angeles"
 
-    def create_schedule(self, *, user_id, schedule_expression, task, description=None):
+    def __init__(self, reminders=None):
+        self.created = []
+        self.deleted = []
+        self.reminders = reminders or []
+
+    def create_schedule(self, *, user_id, schedule_expression, task):
         self.created.append((user_id, schedule_expression, task))
+        return True
+
+    def list_reminders(self, user_id):
+        return [r for r in self.reminders if r.name.startswith(f"gp-{user_id}-")]
+
+    def delete_reminder(self, user_id, name):
+        if not name.startswith(f"gp-{user_id}-"):
+            return False
+        self.deleted.append(name)
         return True
 
 
@@ -66,30 +107,46 @@ def _runtime(memory=None, agent=None, scheduler=None):
     )
 
 
-def test_full_turn_retrieves_processes_and_persists():
-    memory = FakeMemory([MemoryContextRecord("Has a dog named Rex", Confidence.EXPLICIT)])
+def _future_at(days=1):
+    day = datetime.now(PACIFIC).date().toordinal() + days
+    return f"at({datetime.fromordinal(day).strftime('%Y-%m-%d')}T09:00:00)"
+
+
+def test_full_turn_retrieves_loads_history_and_persists_raw_message():
+    history = [{"role": "user", "content": [{"text": "hi"}]},
+               {"role": "assistant", "content": [{"text": "hello"}]}]
+    memory = FakeMemory([MemoryContextRecord("Has a dog named Rex", Confidence.EXPLICIT)], history=history)
     agent = FakeAgent()
     out = _runtime(memory, agent).handle_invocation(
         {"user_id": "owner", "session_id": "s1", "message": "What's my dog's name?"}
     )
     assert out["ok"] and out["text"] == "Hello!"
     assert memory.retrieved == [("owner", "What's my dog's name?")]
-    prompt = agent.process_calls[0]["system_prompt"]
-    assert prompt.startswith("PERSONA") and "Has a dog named Rex" in prompt
-    assert agent.process_calls[0]["message"].startswith("What's my dog's name?")
-    assert "current date and time" in agent.process_calls[0]["message"]
-    # The original message (without the time hint) is what gets persisted.
+    assert memory.history_calls == [("owner", "s1", 10)]
+    call = agent.chat_calls[0]
+    assert call["history"] == history
+    assert call["system_prompt"].startswith("PERSONA") and "Has a dog named Rex" in call["system_prompt"]
+    assert call["message"].startswith("What's my dog's name?")
+    assert "America/Los_Angeles" in call["message"]
+    assert set(call["tools"]) == {"schedule_reminder", "list_reminders", "cancel_reminder",
+                                  "remember", "search_memories", "forget_memory"}
+    # The original message (without the time context) is what gets persisted.
     _, session, messages = memory.persisted[0]
     assert session == "s1"
     assert messages[0] == {"role": "USER", "content": "What's my dog's name?"}
     assert out["metadata"]["memory_records_retrieved"] == 1
 
 
+def test_now_hint_is_local_time():
+    hint = now_hint(datetime(2026, 12, 14, 13, 5, tzinfo=PACIFIC))
+    assert "Monday, December 14, 2026, 1:05 PM PST" in hint and "America/Los_Angeles" in hint
+
+
 def test_images_are_passed_through_and_empty_message_uses_default_query():
     memory, agent = FakeMemory(), FakeAgent()
     images = [{"data": "aGk=", "media_type": "image/png"}]
     _runtime(memory, agent).handle_invocation({"user_id": "owner", "images": images})
-    assert agent.process_calls[0]["images"] == images
+    assert agent.chat_calls[0]["images"] == images
     assert memory.retrieved[0][1]  # non-empty fallback query
 
 
@@ -129,24 +186,79 @@ def test_persist_failure_still_returns_reply():
     assert out["ok"] and out["metadata"]["transcript_persisted"] is False
 
 
-def test_schedule_directive_creates_reminder_and_is_stripped():
+def test_requested_reminder_is_scheduled_in_local_time():
     scheduler = FakeScheduler()
-    agent = FakeAgent(reply='Will do.\n[[SCHEDULE expr="rate(1 days)" task="stretch"]]')
+    when = _future_at(1)
+    agent = FakeAgent(reply="Done.", tool_calls=[("schedule_reminder", {"when": when, "task": "Call Maya!"})])
     out = _runtime(agent=agent, scheduler=scheduler).handle_invocation(
-        {"user_id": "owner", "message": "remind me daily to stretch"}
+        {"user_id": "owner", "message": "Remind me tomorrow at 9am to call Maya"}
     )
-    assert out["text"] == "Will do."
-    assert scheduler.created == [("owner", "rate(1 days)", "stretch")]
+    assert scheduler.created == [("owner", when, "call_maya")]
+    assert out["metadata"]["schedules_created"] == 1
+    assert "America/Los_Angeles" in agent.tool_results[0]
 
 
-def test_extraction_fallback_runs_only_with_scheduling_intent():
+def test_model_cannot_schedule_a_reminder_the_user_did_not_ask_for():
     scheduler = FakeScheduler()
-    agent = FakeAgent(reply="Sure.", extracted=[{"expr": "rate(1 days)", "task": "water"}])
-    rt = _runtime(agent=agent, scheduler=scheduler)
-    rt.handle_invocation({"user_id": "owner", "message": "what's 2+2"})
-    assert scheduler.created == []
-    rt.handle_invocation({"user_id": "owner", "message": "remind me every day"})
-    assert scheduler.created == [("owner", "rate(1 days)", "water")]
+    agent = FakeAgent(reply="Try a lentil curry.",
+                      tool_calls=[("schedule_reminder", {"when": _future_at(1), "task": "dinner"})])
+    out = _runtime(agent=agent, scheduler=scheduler).handle_invocation(
+        {"user_id": "owner", "message": "What should I cook for dinner tonight?"}
+    )
+    assert scheduler.created == [] and out["metadata"]["schedules_created"] == 0
+    assert agent.tool_results[0].startswith("Not allowed")
+
+
+@pytest.mark.parametrize("when", ["at(2020-01-01T09:00:00)", "at(tomorrow 9am)", "cron(0 9 * *)", "9am"])
+def test_bad_or_past_times_are_rejected(when):
+    scheduler = FakeScheduler()
+    agent = FakeAgent(tool_calls=[("schedule_reminder", {"when": when, "task": "x"})])
+    _runtime(agent=agent, scheduler=scheduler).handle_invocation({"user_id": "owner", "message": "remind me"})
+    assert scheduler.created == [] and agent.tool_results[0].startswith("Invalid time")
+
+
+def test_list_and_cancel_only_touch_this_users_reminders():
+    scheduler = FakeScheduler([Reminder("gp-owner-water-abc123", "water", "cron(0 9 * * ? *)", "America/Los_Angeles"),
+                               Reminder("gp-other-water-def456", "water", "cron(0 9 * * ? *)", "America/Los_Angeles")])
+    agent = FakeAgent(tool_calls=[("list_reminders", {}),
+                                  ("cancel_reminder", {"reminder_id": "gp-other-water-def456"}),
+                                  ("cancel_reminder", {"reminder_id": "gp-owner-water-abc123"})])
+    _runtime(agent=agent, scheduler=scheduler).handle_invocation(
+        {"user_id": "owner", "message": "cancel my water reminder"}
+    )
+    assert "gp-other" not in agent.tool_results[0]
+    assert agent.tool_results[1].startswith("No such reminder")
+    assert scheduler.deleted == ["gp-owner-water-abc123"]
+
+
+def test_remember_needs_the_users_request_and_refuses_id_numbers():
+    memory = FakeMemory()
+    agent = FakeAgent(tool_calls=[("remember", {"fact": "The user likes jazz.", "category": "preference"})])
+    _runtime(memory, agent).handle_invocation({"user_id": "owner", "message": "I like jazz"})
+    assert memory.remembered == [] and agent.tool_results[0].startswith("Not allowed")
+
+    agent = FakeAgent(tool_calls=[("remember", {"fact": "The user likes jazz.", "category": "music?"}),
+                                  ("remember", {"fact": "The user's SSN is 123-45-6789.", "category": "other"}),
+                                  ("remember", {"fact": "Card 4111 1111 1111 1111", "category": "other"})])
+    out = _runtime(memory, agent).handle_invocation({"user_id": "owner", "message": "please remember I like jazz"})
+    assert memory.remembered == [("owner", "The user likes jazz.", "other")]
+    assert all(r.startswith("Refused") for r in agent.tool_results[1:])
+    assert out["metadata"]["tool_actions"] == ["remember"]
+
+
+def test_forget_needs_the_users_request():
+    memory = FakeMemory([MemoryContextRecord("Sister Maya lives in Denver", Confidence.EXPLICIT, record_id="mem-1")])
+    calls = [("search_memories", {"query": "sister"}), ("forget_memory", {"memory_ids": ["mem-1", "mem-2"]})]
+    agent = FakeAgent(tool_calls=calls)
+    _runtime(memory, agent).handle_invocation({"user_id": "owner", "message": "where does Maya live?"})
+    assert "id=mem-1" in agent.tool_results[0] and memory.forgotten == []
+
+    agent = FakeAgent(tool_calls=calls)
+    out = _runtime(memory, agent).handle_invocation({"user_id": "owner", "message": "forget where my sister lives"})
+    assert memory.forgotten == [("owner", "mem-1"), ("owner", "mem-2")]
+    assert agent.tool_results[1] == "Forgotten: 2 memories."
+    # Not persisted, so extraction can't re-learn the forgotten fact.
+    assert out["metadata"]["transcript_persisted"] is False and len(memory.persisted) == 1
 
 
 def test_cron_turn_composes_reminder_and_is_not_persisted():
@@ -157,7 +269,7 @@ def test_cron_turn_composes_reminder_and_is_not_persisted():
     )
     assert out["text"] == "Time to call mom!"
     assert out["metadata"]["transcript_persisted"] is False
-    assert memory.persisted == [] and agent.process_calls == []
+    assert memory.persisted == [] and agent.chat_calls == [] and memory.history_calls == []
     assert '"call mom"' in agent.reminder_calls[0]
 
 
@@ -166,23 +278,3 @@ def test_cron_nothing_due_yields_empty_text():
         {"user_id": "owner", "invocation_type": "cron"}
     )
     assert out["ok"] and out["text"] == "" and out["metadata"]["delivered"] is False
-
-
-def test_model_cannot_schedule_a_reminder_the_user_did_not_ask_for():
-    scheduler = FakeScheduler()
-    agent = FakeAgent(
-        reply='Try a lentil curry.\n[[SCHEDULE expr="at(2026-12-14T21:00:00)" task="dinner"]]',
-        extracted=[{"expr": "rate(1 days)", "task": "dinner"}],
-    )
-    out = _runtime(agent=agent, scheduler=scheduler).handle_invocation(
-        {"user_id": "owner", "message": "What should I cook for dinner tonight?"}
-    )
-    assert out["text"] == "Try a lentil curry."  # tag stripped
-    assert scheduler.created == [] and out["metadata"]["schedules_created"] == 0
-
-
-def test_reply_promising_a_reminder_does_not_trigger_extraction_alone():
-    scheduler = FakeScheduler()
-    agent = FakeAgent(reply="I'll remind you daily!", extracted=[{"expr": "rate(1 days)", "task": "x"}])
-    _runtime(agent=agent, scheduler=scheduler).handle_invocation({"user_id": "owner", "message": "thanks"})
-    assert scheduler.created == []

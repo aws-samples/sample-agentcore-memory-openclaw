@@ -60,18 +60,18 @@ def test_upgrade_persists_across_turns_and_revert_restores():
 
     out = rt.handle_invocation({"user_id": "owner", "message": "Andy, upgrade"})
     assert out["metadata"]["persona_mode"] == "upgraded"
-    assert agent.process_calls[-1]["system_prompt"].startswith("UPGRADED-ANDY")
-    assert "new directive module has just been installed" in agent.process_calls[-1]["message"]
+    assert agent.chat_calls[-1]["system_prompt"].startswith("UPGRADED-ANDY")
+    assert "new directive module has just been installed" in agent.chat_calls[-1]["message"]
     assert out["metadata"]["transcript_persisted"] is False and memory.persisted == []
 
     rt.handle_invocation({"user_id": "owner", "message": "what's on today?"})
-    assert agent.process_calls[-1]["system_prompt"].startswith("UPGRADED-ANDY")
-    assert "directive" not in agent.process_calls[-1]["message"]
+    assert agent.chat_calls[-1]["system_prompt"].startswith("UPGRADED-ANDY")
+    assert "directive" not in agent.chat_calls[-1]["message"]
     assert len(memory.persisted) == 1
 
     rt.handle_invocation({"user_id": "owner", "message": "revert"})
-    assert agent.process_calls[-1]["system_prompt"].startswith("STANDARD-ANDY")
-    assert "original directive is restored" in agent.process_calls[-1]["message"]
+    assert agent.chat_calls[-1]["system_prompt"].startswith("STANDARD-ANDY")
+    assert "original directive is restored" in agent.chat_calls[-1]["message"]
     assert store.get("owner") is PersonaMode.STANDARD
 
 
@@ -79,7 +79,7 @@ def test_repeating_current_mode_is_a_normal_turn():
     agent = FakeAgent()
     out = _runtime(agent=agent).handle_invocation({"user_id": "owner", "message": "revert"})
     assert out["metadata"]["persona_mode"] == "standard"
-    assert "System context: the directive" not in agent.process_calls[-1]["message"]
+    assert "System context: the directive" not in agent.chat_calls[-1]["message"]
 
 
 def test_cron_turn_uses_mode_but_cannot_switch_it():

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 import time
 from datetime import datetime, timezone
 
@@ -186,3 +188,57 @@ def test_write_records_counts_and_degrades():
     assert AgentMemory("m", client=client).write_records([{"x": 1}]) == 2
     assert AgentMemory("m", client=_Client(raise_on={"batch"})).write_records([{"x": 1}]) == 0
     assert AgentMemory("m", client=_Client()).write_records([]) == 0
+
+
+def test_events_to_messages_orders_merges_and_trims():
+    from gp_agent.memory import events_to_messages
+
+    def ev(*pairs):
+        return {"payload": [{"conversational": {"role": r, "content": {"text": t}}} for r, t in pairs]}
+
+    newest_first = [ev(("USER", "q3")), ev(("USER", "q2"), ("ASSISTANT", "a2")), ev(("ASSISTANT", "a1"))]
+    assert events_to_messages(newest_first) == [
+        {"role": "user", "content": [{"text": "q2"}]},
+        {"role": "assistant", "content": [{"text": "a2"}]},
+    ]
+    assert events_to_messages([]) == []
+
+
+class _RecordClient:
+    def __init__(self, namespaces):
+        self.namespaces = namespaces
+        self.deleted = []
+        self.created = []
+
+    def get_memory_record(self, **kwargs):
+        return {"memoryRecord": {"namespaces": self.namespaces}}
+
+    def delete_memory_record(self, **kwargs):
+        self.deleted.append(kwargs["memoryRecordId"])
+
+    def list_events(self, **kwargs):
+        raise RuntimeError("down")
+
+    def batch_create_memory_records(self, **kwargs):
+        self.created.extend(kwargs["records"])
+        return {"successfulRecords": [{}], "failedRecords": []}
+
+
+@pytest.mark.parametrize("namespaces,ok", [
+    (["user/owner/memory"], True), (["/user/owner/memory/"], True),
+    (["/user/other/memory/"], False), (["/user/owner2/memory/"], False), ([], False),
+])
+def test_forget_only_deletes_the_users_own_records(namespaces, ok):
+    client = _RecordClient(namespaces)
+    assert AgentMemory("m", client=client).forget("owner", "mem-1") is ok
+    assert client.deleted == (["mem-1"] if ok else [])
+
+
+def test_remember_writes_to_user_namespace_and_history_degrades():
+    client = _RecordClient([])
+    memory = AgentMemory("m", client=client)
+    assert memory.remember("owner", "The user likes jazz.", category="preference")
+    record = client.created[0]
+    assert record["namespaces"] == ["user/owner/memory"]
+    assert record["metadata"]["category"] == {"stringValue": "preference"}
+    assert memory.recent_turns("owner", "s", 10) == []

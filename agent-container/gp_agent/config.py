@@ -16,9 +16,20 @@ ENABLE_PROMPT_CACHE_ENV = "ENABLE_PROMPT_CACHE"
 CRON_SCHEDULER_ROLE_ARN_ENV = "CRON_SCHEDULER_ROLE_ARN"
 CRON_INVOKER_FUNCTION_ARN_ENV = "CRON_INVOKER_FUNCTION_ARN"
 CRON_SCHEDULER_GROUP_ENV = "CRON_SCHEDULER_GROUP"
+USER_TIMEZONE_ENV = "USER_TIMEZONE"
 
 DEFAULT_MODEL_ID = "us.anthropic.claude-haiku-4-5-20251001-v1:0"
 DEFAULT_PROMPT_CACHE = True
+# The owner's IANA timezone: reminders and "now" are local wall-clock times.
+DEFAULT_TIMEZONE = "America/Los_Angeles"
+
+# --- Conversation -----------------------------------------------------------------
+# Earlier turns of the current session replayed to the model (one turn = the
+# user's message plus Andy's reply).
+HISTORY_TURNS = 10
+# Room for Claude Haiku 5.5, whose default thinking counts toward max tokens.
+CHAT_MAX_TOKENS = 8192
+REMINDER_MAX_TOKENS = 2048
 
 # --- Memory retrieval / assembly bounds ---------------------------------------
 MAX_MEMORIES_IN_CONTEXT = 50

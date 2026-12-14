@@ -13,22 +13,23 @@ companion or the Cron Lambda)::
       "task_type": "..."             # cron only
     }
 
-Per turn: validate the user, retrieve and assemble memories, build the system
-prompt, run the model, create any agreed reminders, persist the turn.
+Per turn: validate the user, apply any persona-mode command, retrieve
+memories, load the session's recent history, run the Strands agent with this
+turn's tools, persist the user's message and the reply.
 
-Phases 2 and 4 add, in order: Presidio redaction of the inbound message, recent
-history from ``ListEvents``, a Strands agent with policy hooks, and redaction of
-the reply before ``CreateEvent``.
+Phase 4 adds Presidio redaction of the inbound message and of the reply before
+``CreateEvent``.
 """
 
 from __future__ import annotations
 
 import logging
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any, Optional, Protocol
+from zoneinfo import ZoneInfo
 
-from .config import CRON_INVOCATION_TYPE
+from .config import CRON_INVOCATION_TYPE, DEFAULT_TIMEZONE, HISTORY_TURNS
 from .identity import is_valid_user_id
 from .memory import AgentMemory, assemble_memory_context, render_memory_context
 from .persona import build_system_prompt
@@ -39,13 +40,8 @@ from .persona_mode import (
     detect_mode_command,
     mode_change_note,
 )
-from .scheduling import (
-    ReminderScheduler,
-    build_cron_nudge_prompt,
-    has_scheduling_intent,
-    interpret_cron_response,
-    parse_schedule_directives,
-)
+from .scheduling import ReminderScheduler, build_cron_nudge_prompt, interpret_cron_response
+from .tools import Permissions, TurnContext, build_tools
 
 logger = logging.getLogger("gp_agent.runtime")
 
@@ -55,15 +51,17 @@ DEFAULT_SEARCH_QUERY = "the user's preferences, people, routines and ongoing pla
 class Agent(Protocol):
     """The model adapter the runtime drives (see :mod:`gp_agent.bedrock`)."""
 
-    def process(
-        self, *, system_prompt: str, message: str, images: Optional[list[dict[str, Any]]] = None
+    def chat(
+        self,
+        *,
+        system_prompt: str,
+        history: list[dict[str, Any]],
+        message: str,
+        images: Optional[list[dict[str, Any]]] = None,
+        tools: Optional[list[Any]] = None,
     ) -> str: ...
 
     def compose_reminder(self, *, system_prompt: str, message: str) -> str: ...
-
-    def extract_schedule_directives(
-        self, *, user_message: str, assistant_reply: str, now_iso: str
-    ) -> list[dict[str, str]]: ...
 
 
 def error_envelope(error: str, message: str) -> dict[str, Any]:
@@ -71,13 +69,12 @@ def error_envelope(error: str, message: str) -> dict[str, Any]:
     return {"ok": False, "error": error, "message": message}
 
 
-def _now_hint() -> str:
-    # Injected into the user turn (not the cached system prompt) so the model can
-    # compute absolute reminder times; the original message is what is persisted.
-    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+def now_hint(now: datetime) -> str:
+    """Context appended to the user turn (not the cached system prompt, not
+    persisted) so the model knows the user's local date and time."""
     return (
-        f"\n\n[System context: the current date and time is {now} (UTC). "
-        "Use this as 'now' when scheduling reminders.]"
+        f"\n\n[Context: it is now {now:%A, %B %-d, %Y, %-I:%M %p} {now.tzname()} "
+        f"(timezone {now.tzinfo}). Reminder times are in this timezone.]"
     )
 
 
@@ -94,6 +91,8 @@ class AgentRuntime:
         scheduler: Optional[ReminderScheduler] = None,
         upgraded_persona: Optional[str] = None,
         mode_store: Optional[ModeStore] = None,
+        timezone_name: str = DEFAULT_TIMEZONE,
+        history_turns: int = HISTORY_TURNS,
     ) -> None:
         self._memory = memory
         self._agent = agent
@@ -104,6 +103,8 @@ class AgentRuntime:
         self._model_id = model_id
         self._scheduler = scheduler
         self._mode_store: ModeStore = mode_store or InMemoryModeStore()
+        self._tz = ZoneInfo(timezone_name)
+        self._history_turns = history_turns
 
     def handle_invocation(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Run one turn and return a response envelope.
@@ -149,16 +150,30 @@ class AgentRuntime:
         assembled = assemble_memory_context(self._memory.retrieve(user_id, search_query))
         system_prompt = build_system_prompt(self._personas[mode], render_memory_context(assembled))
 
+        now = datetime.now(self._tz)
+        ctx: Optional[TurnContext] = None
         try:
             if is_cron:
                 response_text = self._agent.compose_reminder(
-                    system_prompt=system_prompt, message=build_cron_nudge_prompt(task_type)
+                    system_prompt=system_prompt,
+                    message=build_cron_nudge_prompt(task_type) + now_hint(now),
                 )
             else:
-                response_text = self._agent.process(
+                ctx = TurnContext(
+                    user_id=user_id,
+                    now=now,
+                    permissions=Permissions.from_user_message(message),
+                    memory=self._memory,
+                    scheduler=self._scheduler,
+                    search=lambda query: self._memory.retrieve(user_id, query),
+                )
+                history = self._memory.recent_turns(user_id, session_id, self._history_turns)
+                response_text = self._agent.chat(
                     system_prompt=system_prompt,
-                    message=message + mode_note + _now_hint(),
+                    history=history,
+                    message=message + mode_note + now_hint(now),
                     images=images,
+                    tools=build_tools(ctx),
                 )
         except Exception:  # noqa: BLE001
             logger.exception("Agent failed to process the invocation")
@@ -182,21 +197,15 @@ class AgentRuntime:
                 },
             }
 
-        # Reminders are only created when the user's own message asks for one;
-        # the model alone (or text it was shown) can never schedule anything.
-        user_asked = has_scheduling_intent(message)
-        response_text, schedules_created = self._apply_schedule_directives(
-            user_id, response_text, allowed=user_asked
-        )
-        if schedules_created == 0 and self._scheduler is not None and user_asked:
-            schedules_created += self._extract_and_create_schedules(
-                user_id=user_id, user_message=message, assistant_reply=response_text
-            )
+        if ctx and ctx.actions:
+            logger.info("Tool actions this turn: %s", ",".join(ctx.actions))
 
-        # A mode-switch turn is not persisted, so extraction never stores
-        # "Andy was upgraded" as a fact about the user.
+        # Not persisted: a mode-switch turn (so extraction never stores "Andy
+        # was upgraded" as a fact) and a turn that deleted memories (so
+        # extraction can't re-learn the fact from "forget that my sister...").
+        forgot = bool(ctx and ctx.count("forget"))
         persisted = False
-        if not mode_changed:
+        if not mode_changed and not forgot:
             persisted = self._memory.persist(
                 user_id,
                 session_id,
@@ -214,55 +223,8 @@ class AgentRuntime:
                 "memory_records_retrieved": len(assembled),
                 "session_id": session_id,
                 "transcript_persisted": persisted,
-                "schedules_created": schedules_created,
+                "schedules_created": ctx.count("schedule") if ctx else 0,
+                "tool_actions": list(ctx.actions) if ctx else [],
                 "persona_mode": mode.value,
             },
         }
-
-    def _apply_schedule_directives(
-        self, user_id: str, response_text: str, *, allowed: bool = True
-    ) -> tuple[str, int]:
-        """Create reminders from ``[[SCHEDULE]]`` tags when allowed; always strip them."""
-        cleaned, directives = parse_schedule_directives(response_text)
-        created = 0
-        if directives and not allowed:
-            logger.warning("Ignoring %d unrequested reminder tag(s)", len(directives))
-        elif directives:
-            if self._scheduler is None:
-                logger.warning(
-                    "Agent requested %d reminder(s) but scheduling is not configured",
-                    len(directives),
-                )
-            else:
-                for directive in directives:
-                    if self._scheduler.create_schedule(
-                        user_id=user_id,
-                        schedule_expression=directive["expr"],
-                        task=directive["task"],
-                    ):
-                        created += 1
-        if not cleaned and created:
-            cleaned = "Done. I'll send you a reminder."
-        return cleaned, created
-
-    def _extract_and_create_schedules(
-        self, *, user_id: str, user_message: str, assistant_reply: str
-    ) -> int:
-        """Fallback: extract agreed reminders from the turn and create them."""
-        if self._scheduler is None:
-            return 0
-        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        directives = self._agent.extract_schedule_directives(
-            user_message=user_message, assistant_reply=assistant_reply, now_iso=now_iso
-        )
-        created = 0
-        for directive in directives:
-            if self._scheduler.create_schedule(
-                user_id=user_id,
-                schedule_expression=directive["expr"],
-                task=directive["task"],
-            ):
-                created += 1
-        if created:
-            logger.info("Schedule extraction pass created %d reminder(s)", created)
-        return created

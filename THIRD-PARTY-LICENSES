@@ -21,6 +21,10 @@ Python dependencies
 ================================================================================
 
 3) boto3 / botocore — Apache License 2.0 — https://github.com/boto/boto3
+4) Strands Agents (strands-agents) — Apache License 2.0 —
+   https://github.com/strands-agents/sdk-python (and its dependencies: httpx,
+   pydantic, mcp, opentelemetry, jsonschema, pyyaml, docstring-parser, watchdog;
+   all permissive licenses: BSD/MIT/Apache-2.0)
 
 Test-only (not shipped): pytest (MIT), hypothesis (MPL-2.0).
 

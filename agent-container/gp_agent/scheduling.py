@@ -1,34 +1,33 @@
 """Reminders via EventBridge Scheduler.
 
-When the agent agrees to a reminder, the runtime creates a schedule in a
-dedicated group whose target is the Cron Lambda. When it fires, the Cron Lambda
-re-invokes the runtime (``invocation_type="cron"``), which composes the reminder
-text from memory and hands it to the outbound channel.
+The agent creates reminders through its ``schedule_reminder`` tool (see
+:mod:`gp_agent.tools`). Each reminder is a schedule in a dedicated group whose
+target is the cron Lambda. When it fires, the Lambda re-invokes the runtime
+(``invocation_type="cron"``), which writes the reminder text and queues it for
+the Signal relay.
 
-Two ways a reminder is recognized after a turn:
-
-1. A ``[[SCHEDULE expr="..." task="..."]]`` directive in the reply (parsed and
-   stripped before the user sees it).
-2. A JSON-only extraction pass over the turn, gated on scheduling keywords, for
-   when the model agreed in prose without emitting a directive.
-
-Phase 2 replaces both with an explicit ``schedule_reminder`` tool; the
-extraction pass stays as a fallback until the tool proves reliable.
+Times are the user's local wall-clock times: every schedule carries
+``ScheduleExpressionTimezone`` (e.g. ``America/Los_Angeles``), so EventBridge
+handles daylight saving.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
 import re
-from datetime import datetime, timezone
+from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, Optional
+from zoneinfo import ZoneInfo
 
 from .config import (
     CRON_INVOKER_FUNCTION_ARN_ENV,
     CRON_SCHEDULER_GROUP_ENV,
     CRON_SCHEDULER_ROLE_ARN_ENV,
+    DEFAULT_TIMEZONE,
 )
 
 logger = logging.getLogger("gp_agent.scheduling")
@@ -42,31 +41,67 @@ SWEEP_TASK_TYPE = "scheduled_check"
 # Sentinel the model emits on a sweep when nothing is due; mapped to "".
 NOTHING_DUE_SENTINEL = "NOTHING_DUE"
 
+_AT_FORMAT = "%Y-%m-%dT%H:%M:%S"
+
 
 # =============================================================================
-# Schedule construction (pure)
+# Names and expressions (pure)
 # =============================================================================
 def _slugify_schedule_token(value: str) -> str:
     """Reduce a string to the Scheduler name charset ``[0-9a-zA-Z-_.]``."""
     return re.sub(r"[^0-9a-zA-Z._-]+", "-", (value or "").strip()).strip("-")
 
 
-def derive_schedule_name(user_id: str, task: str) -> str:
-    """Derive a deterministic schedule name, unique per user + task.
+def schedule_name_prefix(user_id: str) -> str:
+    """Prefix shared by all of one user's schedules (for listing)."""
+    return f"{SCHEDULE_NAME_PREFIX}-{_slugify_schedule_token(user_id) or 'user'}-"
 
-    Deterministic so re-requesting the same reminder targets the same schedule
-    instead of creating a duplicate. Truncated to the 64-character limit.
 
-    Args:
-        user_id: The user the reminder belongs to.
-        task: The task label.
+def derive_schedule_name(user_id: str, task: str, schedule_expression: str) -> str:
+    """Deterministic name, unique per user + task + time.
+
+    The same reminder requested twice maps to the same schedule (no duplicate),
+    while the same task at two different times gets two schedules.
 
     Returns:
         A name matching ``[0-9a-zA-Z-_.]{1,64}``.
     """
-    user_token = _slugify_schedule_token(user_id) or "user"
+    digest = hashlib.sha256(f"{task}|{schedule_expression}".encode()).hexdigest()[:6]
+    prefix = schedule_name_prefix(user_id)
     task_token = _slugify_schedule_token(task) or "reminder"
-    return f"{SCHEDULE_NAME_PREFIX}-{user_token}-{task_token}"[:MAX_SCHEDULE_NAME_LENGTH]
+    room = MAX_SCHEDULE_NAME_LENGTH - len(prefix) - len(digest) - 1
+    return f"{prefix}{task_token[:max(room, 1)]}-{digest}"[:MAX_SCHEDULE_NAME_LENGTH]
+
+
+_EXPR_RE = re.compile(r"^(at|rate|cron)\((.+)\)$", re.IGNORECASE)
+
+
+def is_valid_schedule_expression(expr: str) -> bool:
+    """Cheap shape check: ``at(...)``, ``rate(...)`` or ``cron(...)`` only."""
+    return bool(_EXPR_RE.match((expr or "").strip()))
+
+
+def validate_schedule_expression(expr: str, *, now: datetime) -> Optional[str]:
+    """Return an error message, or ``None`` when ``expr`` is usable.
+
+    ``at(...)`` must be a local ``YYYY-MM-DDTHH:MM:SS`` strictly after ``now``
+    (an aware datetime in the user's timezone).
+    """
+    value = (expr or "").strip()
+    match = _EXPR_RE.match(value)
+    if not match:
+        return "Use at(YYYY-MM-DDTHH:MM:SS), cron(...) or rate(...)."
+    kind, inner = match.group(1).lower(), match.group(2).strip()
+    if kind == "at":
+        try:
+            when = datetime.strptime(inner, _AT_FORMAT).replace(tzinfo=now.tzinfo)
+        except ValueError:
+            return "at() needs a local time formatted YYYY-MM-DDTHH:MM:SS."
+        if when <= now:
+            return "That time is in the past; pick a future time."
+    elif kind == "cron" and len(inner.split()) != 6:
+        return "cron() needs six fields: minutes hours day-of-month month day-of-week year."
+    return None
 
 
 def build_create_schedule_kwargs(
@@ -77,38 +112,30 @@ def build_create_schedule_kwargs(
     group_name: str,
     invoker_arn: str,
     role_arn: str,
-    description: Optional[str] = None,
+    timezone_name: str = DEFAULT_TIMEZONE,
 ) -> dict[str, Any]:
     """Build the ``scheduler.create_schedule`` kwargs for a reminder (pure).
 
     The target ``Input`` is ``{"user_ids": [user_id], "task_type": task}``,
-    matching the Cron Lambda's event contract.
-
-    Args:
-        user_id: The user to remind.
-        schedule_expression: ``at(...)``, ``rate(...)`` or ``cron(...)``.
-        task: The task label (becomes ``task_type``).
-        group_name: The reminder schedule group.
-        invoker_arn: The Cron Lambda ARN.
-        role_arn: The role EventBridge Scheduler assumes to invoke it.
-        description: Optional description.
-
-    Returns:
-        Kwargs for ``create_schedule``.
+    matching the cron Lambda's event contract.
     """
     payload = {"user_ids": [user_id], "task_type": task}
-    kwargs: dict[str, Any] = {
-        "Name": derive_schedule_name(user_id, task),
+    return {
+        "Name": derive_schedule_name(user_id, task, schedule_expression),
         "GroupName": group_name,
         "ScheduleExpression": schedule_expression,
+        "ScheduleExpressionTimezone": timezone_name,
         "FlexibleTimeWindow": {"Mode": "OFF"},
         # Fired one-off at(...) schedules never auto-delete otherwise.
         "ActionAfterCompletion": "DELETE",
         "Target": {"Arn": invoker_arn, "RoleArn": role_arn, "Input": json.dumps(payload)},
     }
-    if description:
-        kwargs["Description"] = description
-    return kwargs
+
+
+def task_from_schedule_name(user_id: str, name: str) -> str:
+    """Recover the task label from a schedule name (best effort)."""
+    rest = name[len(schedule_name_prefix(user_id)) :]
+    return rest.rsplit("-", 1)[0] if "-" in rest else rest
 
 
 # =============================================================================
@@ -119,12 +146,6 @@ def build_cron_nudge_prompt(task_type: str) -> str:
 
     An explicit reminder (any task other than :data:`SWEEP_TASK_TYPE`) must
     always be delivered. A sweep may reply :data:`NOTHING_DUE_SENTINEL`.
-
-    Args:
-        task_type: The scheduled task label.
-
-    Returns:
-        The instruction used as the user message for the cron turn.
     """
     label = (task_type or SWEEP_TASK_TYPE).strip() or SWEEP_TASK_TYPE
     if label == SWEEP_TASK_TYPE:
@@ -148,14 +169,7 @@ def build_cron_nudge_prompt(task_type: str) -> str:
 
 
 def interpret_cron_response(text: str) -> str:
-    """Map a cron response to deliverable text, or ``""`` when nothing to send.
-
-    Args:
-        text: The raw model response.
-
-    Returns:
-        The reminder text, or ``""``.
-    """
+    """Map a cron response to deliverable text, or ``""`` when nothing to send."""
     stripped = (text or "").strip()
     if not stripped:
         return ""
@@ -165,181 +179,39 @@ def interpret_cron_response(text: str) -> str:
 
 
 # =============================================================================
-# [[SCHEDULE ...]] directives (pure)
+# Intent gates (pure)
 # =============================================================================
-_SCHEDULE_TAG_RE = re.compile(r"\[\[SCHEDULE\b[^\]]*?\]\]", re.IGNORECASE | re.DOTALL)
-_SCHEDULE_EXPR_RE = re.compile(r'expr\s*=\s*"([^"]*)"', re.IGNORECASE)
-_SCHEDULE_TASK_RE = re.compile(r'task\s*=\s*"([^"]*)"', re.IGNORECASE)
-_SCHEDULE_EXPR_PREFIXES = ("at(", "rate(", "cron(")
-
-
-def is_valid_schedule_expression(expr: str) -> bool:
-    """Cheap pre-filter: ``at(...)``, ``rate(...)`` or ``cron(...)`` only."""
-    value = (expr or "").strip()
-    return value.endswith(")") and value.lower().startswith(_SCHEDULE_EXPR_PREFIXES)
-
-
-def parse_schedule_directives(text: str) -> tuple[str, list[dict[str, str]]]:
-    """Extract ``[[SCHEDULE ...]]`` directives and strip them from the reply.
-
-    Invalid tags are stripped but not returned. ``task`` defaults to
-    ``"reminder"``.
-
-    Args:
-        text: The raw reply.
-
-    Returns:
-        ``(cleaned_text, directives)``.
-    """
-    if not text:
-        return "", []
-    directives: list[dict[str, str]] = []
-    for tag in _SCHEDULE_TAG_RE.findall(text):
-        expr_match = _SCHEDULE_EXPR_RE.search(tag)
-        if not expr_match:
-            continue
-        expr = expr_match.group(1).strip()
-        if not is_valid_schedule_expression(expr):
-            continue
-        task_match = _SCHEDULE_TASK_RE.search(tag)
-        task = (task_match.group(1).strip() if task_match else "") or "reminder"
-        directives.append({"expr": expr, "task": task})
-    cleaned = _SCHEDULE_TAG_RE.sub("", text)
-    # Drop code spans/fences the model wrapped around a tag, now left empty.
-    cleaned = re.sub(r"(?m)^[ \t]*`{1,3}[ \t]*`{0,3}[ \t]*$", "", cleaned)
-    cleaned = re.sub(r"[ \t]+\n", "\n", cleaned)
-    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
-    return cleaned, directives
-
-
-# =============================================================================
-# Extraction second pass (pure parts)
-# =============================================================================
+# Reminders and memory edits are only allowed when the USER asked for them in
+# their own recent messages, never on the model's or a tool result's say-so.
 _SCHEDULING_INTENT_KEYWORDS = (
-    "remind",
-    "reminder",
-    "schedule",
-    "every day",
-    "every morning",
-    "every week",
-    "each day",
-    "each week",
-    "daily",
-    "weekly",
-    "nightly",
-    "recurring",
-    "wake me",
-    "nudge",
-    "notify",
-    "alert me",
-    "ping me",
-    "in a few minutes",
-    "minutes from now",
-    "hours from now",
-    "tomorrow",
-    "next week",
-    "at 9",
-    "o'clock",
+    "remind", "reminder", "schedule", "every day", "every morning", "every night",
+    "every week", "each day", "each week", "daily", "weekly", "nightly",
+    "recurring", "wake me", "nudge", "notify", "alert me", "ping me",
+    "minutes from now", "hours from now", "in a few minutes", "cancel",
 )
 
 
 def has_scheduling_intent(text: str) -> bool:
-    """Keyword gate for the extraction pass (errs toward recall)."""
+    """Whether the user's text asks to create, list or cancel a reminder."""
     lowered = (text or "").lower()
     return any(keyword in lowered for keyword in _SCHEDULING_INTENT_KEYWORDS)
-
-
-SCHEDULE_EXTRACTION_SYSTEM_PROMPT = (
-    "You are a precise scheduling extractor. You are given a user's message and "
-    "the assistant's reply to it. Your ONLY job is to output the reminders the "
-    "assistant actually agreed to set, as strict JSON: no prose, no markdown, no "
-    "code fences. Output exactly one JSON object of the form "
-    '{"schedules": [{"expr": "<expression>", "task": "<short_label>"}]}. '
-    "Rules: (1) Include a reminder ONLY when the assistant clearly confirmed it "
-    "would remind the user; if it is still asking a question or has not "
-    'committed, output {"schedules": []}. '
-    "(2) expr MUST be a valid Amazon EventBridge Scheduler expression, all times "
-    "in UTC, computed from the provided current UTC time. "
-    "(3) If the reminder RECURS ('every', 'daily', 'each morning', 'weekly', "
-    "etc.) you MUST use a recurring expression: "
-    "cron(minutes hours day-of-month month day-of-week year) or "
-    "rate(<n> <minutes|hours|days>), NEVER a one-off at(). Convert the stated "
-    "local time to UTC. "
-    "(4) Use one-off at(YYYY-MM-DDTHH:MM:SS) ONLY for a single non-recurring "
-    "reminder, strictly in the FUTURE relative to the current UTC time; if the "
-    "stated clock time already passed today, roll it to the next day. Prefer the "
-    "exact absolute time the assistant already stated. "
-    "(5) task is a short snake_case label (e.g. call_mom, pay_rent). "
-    "(6) Output ONLY the JSON object."
-)
-
-
-def _at_expression_is_future(expr: str, now: datetime) -> bool:
-    """``True`` for rate/cron, or an ``at(...)`` strictly after ``now``."""
-    value = (expr or "").strip()
-    if not value.lower().startswith("at("):
-        return True
-    inner = value[value.find("(") + 1 : value.rfind(")")].strip()
-    try:
-        when = datetime.strptime(inner, "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
-    except ValueError:
-        return False
-    return when > now
-
-
-def build_schedule_extraction_user_prompt(
-    *, user_message: str, assistant_reply: str, now_iso: str
-) -> str:
-    """Build the user turn for the extraction pass."""
-    return (
-        f"Current UTC time: {now_iso}\n\n"
-        f"User message:\n{user_message}\n\n"
-        f"Assistant reply:\n{assistant_reply}\n\n"
-        "Extract the reminders the assistant agreed to set as JSON now."
-    )
-
-
-def parse_extracted_schedules(raw: str, *, now: Optional[datetime] = None) -> list[dict[str, str]]:
-    """Parse the extraction JSON into validated directives (never raises).
-
-    Args:
-        raw: The raw extraction output (may be wrapped in prose).
-        now: When given, past one-off ``at(...)`` entries are dropped.
-
-    Returns:
-        ``[{"expr", "task"}]`` (possibly empty).
-    """
-    text = (raw or "").strip()
-    start, end = text.find("{"), text.rfind("}")
-    if start == -1 or end == -1 or end < start:
-        return []
-    try:
-        data = json.loads(text[start : end + 1])
-    except (ValueError, TypeError):
-        return []
-    raw_schedules = data.get("schedules") if isinstance(data, dict) else None
-    if not isinstance(raw_schedules, list):
-        return []
-    directives: list[dict[str, str]] = []
-    for entry in raw_schedules:
-        if not isinstance(entry, dict):
-            continue
-        expr = str(entry.get("expr", "")).strip()
-        if not is_valid_schedule_expression(expr):
-            continue
-        if now is not None and not _at_expression_is_future(expr, now):
-            logger.warning("Dropping past/invalid one-off schedule expr: %s", expr)
-            continue
-        task = str(entry.get("task", "")).strip() or "reminder"
-        directives.append({"expr": expr, "task": task})
-    return directives
 
 
 # =============================================================================
 # Scheduler client
 # =============================================================================
+@dataclass(frozen=True)
+class Reminder:
+    """One of the user's reminder schedules."""
+
+    name: str
+    task: str
+    expression: str
+    timezone: str
+
+
 class ReminderScheduler:
-    """Creates reminder schedules in the dedicated EventBridge Scheduler group."""
+    """Creates, lists and deletes one user's reminders in the reminder group."""
 
     def __init__(
         self,
@@ -347,22 +219,33 @@ class ReminderScheduler:
         group_name: str,
         invoker_arn: str,
         role_arn: str,
+        timezone_name: str = DEFAULT_TIMEZONE,
         client: Optional[Any] = None,
     ) -> None:
         self._group_name = group_name
         self._invoker_arn = invoker_arn
         self._role_arn = role_arn
+        self.timezone_name = timezone_name
         self._client = client
 
     @classmethod
-    def from_env(cls) -> Optional["ReminderScheduler"]:
+    def from_env(cls, timezone_name: str = DEFAULT_TIMEZONE) -> Optional["ReminderScheduler"]:
         """Build from the injected env vars, or ``None`` when any is unset."""
         group_name = os.environ.get(CRON_SCHEDULER_GROUP_ENV, "")
         invoker_arn = os.environ.get(CRON_INVOKER_FUNCTION_ARN_ENV, "")
         role_arn = os.environ.get(CRON_SCHEDULER_ROLE_ARN_ENV, "")
         if not (group_name and invoker_arn and role_arn):
             return None
-        return cls(group_name=group_name, invoker_arn=invoker_arn, role_arn=role_arn)
+        return cls(
+            group_name=group_name,
+            invoker_arn=invoker_arn,
+            role_arn=role_arn,
+            timezone_name=timezone_name,
+        )
+
+    @property
+    def tzinfo(self) -> ZoneInfo:
+        return ZoneInfo(self.timezone_name)
 
     def _scheduler_client(self) -> Any:
         if self._client is None:
@@ -371,15 +254,8 @@ class ReminderScheduler:
             self._client = boto3.client("scheduler")
         return self._client
 
-    def build_kwargs(
-        self,
-        *,
-        user_id: str,
-        schedule_expression: str,
-        task: str,
-        description: Optional[str] = None,
-    ) -> dict[str, Any]:
-        """Build ``create_schedule`` kwargs with this scheduler's config (pure)."""
+    def build_kwargs(self, *, user_id: str, schedule_expression: str, task: str) -> dict[str, Any]:
+        """``create_schedule`` kwargs with this scheduler's config (pure)."""
         return build_create_schedule_kwargs(
             user_id=user_id,
             schedule_expression=schedule_expression,
@@ -387,32 +263,57 @@ class ReminderScheduler:
             group_name=self._group_name,
             invoker_arn=self._invoker_arn,
             role_arn=self._role_arn,
-            description=description,
+            timezone_name=self.timezone_name,
         )
 
-    def create_schedule(
-        self,
-        *,
-        user_id: str,
-        schedule_expression: str,
-        task: str,
-        description: Optional[str] = None,
-    ) -> bool:
+    def create_schedule(self, *, user_id: str, schedule_expression: str, task: str) -> bool:
         """Create a reminder; ``False`` (logged) on failure, never raises."""
-        kwargs = self.build_kwargs(
-            user_id=user_id,
-            schedule_expression=schedule_expression,
-            task=task,
-            description=description,
-        )
+        kwargs = self.build_kwargs(user_id=user_id, schedule_expression=schedule_expression, task=task)
         try:
             self._scheduler_client().create_schedule(**kwargs)
             return True
-        except Exception:  # noqa: BLE001 — degrade gracefully.
-            logger.error(
-                "create_schedule failed (task=%s, expr=%s)",
-                task,
-                schedule_expression,
-                exc_info=True,
-            )
+        except Exception as exc:  # noqa: BLE001 — degrade gracefully.
+            if type(exc).__name__ == "ConflictException":
+                return True  # the identical reminder already exists
+            logger.error("create_schedule failed (task=%s)", task, exc_info=True)
+            return False
+
+    def list_reminders(self, user_id: str) -> list[Reminder]:
+        """The user's pending reminders (empty on error)."""
+        client = self._scheduler_client()
+        prefix = schedule_name_prefix(user_id)
+        reminders: list[Reminder] = []
+        try:
+            token = None
+            while True:
+                kwargs: dict[str, Any] = {"GroupName": self._group_name, "NamePrefix": prefix}
+                if token:
+                    kwargs["NextToken"] = token
+                page = client.list_schedules(**kwargs)
+                for summary in page.get("Schedules", []):
+                    detail = client.get_schedule(GroupName=self._group_name, Name=summary["Name"])
+                    reminders.append(
+                        Reminder(
+                            name=summary["Name"],
+                            task=task_from_schedule_name(user_id, summary["Name"]),
+                            expression=detail.get("ScheduleExpression", ""),
+                            timezone=detail.get("ScheduleExpressionTimezone", "UTC"),
+                        )
+                    )
+                token = page.get("NextToken")
+                if not token:
+                    return reminders
+        except Exception:  # noqa: BLE001
+            logger.error("Listing reminders failed", exc_info=True)
+            return reminders
+
+    def delete_reminder(self, user_id: str, name: str) -> bool:
+        """Delete one of this user's reminders; refuses other users' names."""
+        if not name.startswith(schedule_name_prefix(user_id)):
+            return False
+        try:
+            self._scheduler_client().delete_schedule(GroupName=self._group_name, Name=name)
+            return True
+        except Exception:  # noqa: BLE001
+            logger.error("delete_schedule failed", exc_info=True)
             return False

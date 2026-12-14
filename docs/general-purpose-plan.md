@@ -308,10 +308,17 @@ Record this table in `docs/threat-model.md`.
    - Rewrite the persona files.
    - Reconfigure the Memory resource: keys, namespace, overrides, KMS, expiry.
    - Fix the remaining tests.
-2. **Strands runtime.**
-   - Strands `Agent` + `BedrockModel` (text and images); Python-only Dockerfile.
-   - `ListEvents` history; `remember`, `forget` and `schedule_reminder` tools.
-   - Test locally against Bedrock in us-west-2.
+2. **Strands runtime.** ✅ Done (Dec 2026), tested end to end on Claude Haiku 4.5.
+   - Strands `Agent` + `BedrockModel` (text and images), a fresh agent per turn.
+   - Last 10 turns of the session from `ListEvents`.
+   - Tools: `schedule_reminder`, `list_reminders`, `cancel_reminder`, `remember`,
+     `search_memories`, `forget_memory`; they replace the `[[SCHEDULE]]` tags and
+     the extraction pass. Each tool is bound to the turn's user; state changes are
+     gated on the user's own message (keywords), not on the model.
+   - Local time: `USER_TIMEZONE` (default `America/Los_Angeles`) in the message
+     context and on every schedule (`ScheduleExpressionTimezone`).
+   - A turn that deletes memories is not persisted, so extraction can't re-learn
+     the fact from the request itself.
 3. **Signal channel.**
    - Number, registration, PIN.
    - Relay service, EFS, SQS; the Cron Lambda delivers through SQS.

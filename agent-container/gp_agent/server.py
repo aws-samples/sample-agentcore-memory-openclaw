@@ -13,14 +13,16 @@ import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Optional
 
-from .bedrock import ConverseAgent
+from .bedrock import StrandsAgent
 from .config import (
     DEFAULT_MODEL_ID,
     DEFAULT_PORT,
+    DEFAULT_TIMEZONE,
     INVOCATIONS_PATH,
     MEMORY_ID_ENV,
     MODEL_ID_ENV,
     PING_PATH,
+    USER_TIMEZONE_ENV,
     prompt_cache_enabled,
 )
 from .memory import AgentMemory
@@ -40,14 +42,16 @@ def get_runtime() -> AgentRuntime:
     global _runtime
     if _runtime is None:
         model_id = os.environ.get(MODEL_ID_ENV) or DEFAULT_MODEL_ID
+        timezone_name = os.environ.get(USER_TIMEZONE_ENV) or DEFAULT_TIMEZONE
         _runtime = AgentRuntime(
             memory=AgentMemory(os.environ.get(MEMORY_ID_ENV, "")),
-            agent=ConverseAgent(model_id, enable_prompt_cache=prompt_cache_enabled()),
+            agent=StrandsAgent(model_id, enable_prompt_cache=prompt_cache_enabled()),
             base_persona=load_base_persona(),
             model_id=model_id,
-            scheduler=ReminderScheduler.from_env(),
+            scheduler=ReminderScheduler.from_env(timezone_name),
             upgraded_persona=load_base_persona(upgraded=True),
             mode_store=mode_store_from_env(),
+            timezone_name=timezone_name,
         )
     return _runtime
 

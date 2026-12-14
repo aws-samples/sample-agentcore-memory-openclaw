@@ -21,6 +21,7 @@ those filters BEFORE the vector search. Filtering on a non-indexed key raises
 from __future__ import annotations
 
 import logging
+import uuid
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -573,3 +574,85 @@ class AgentMemory:
                 len(failed),
             )
         return len(successful)
+
+    # ------------------------------------------------------------------
+    # Phase 2: conversation history and explicit remember / forget
+    # ------------------------------------------------------------------
+    def recent_turns(self, user_id: str, session_id: str, max_turns: int) -> list[dict[str, Any]]:
+        """The session's last ``max_turns`` turns as Strands/Converse messages.
+
+        ``ListEvents`` returns newest first, one event per turn holding the
+        USER and ASSISTANT payloads; the result is oldest first, alternating
+        ``user``/``assistant``. ``[]`` on error.
+        """
+        if max_turns <= 0:
+            return []
+        try:
+            response = self._agentcore_client().list_events(
+                memoryId=self._memory_id,
+                actorId=user_id,
+                sessionId=session_id,
+                includePayloads=True,
+                maxResults=max_turns,
+            )
+        except Exception:  # noqa: BLE001 — history is best effort.
+            logger.warning("ListEvents failed; continuing without history", exc_info=True)
+            return []
+        return events_to_messages(response.get("events") or [])
+
+    def remember(self, user_id: str, text: str, *, category: str, sensitivity: str = "normal") -> bool:
+        """Store one explicit fact in the user's namespace."""
+        record = {
+            "requestIdentifier": uuid.uuid4().hex,
+            "namespaces": [derive_long_term_namespace(user_id)],
+            "content": {"text": text},
+            "timestamp": datetime.now(timezone.utc),
+            "metadata": build_metadata_map(
+                {META_CATEGORY: category, META_SENSITIVITY: sensitivity, "source": "explicit"}
+            ),
+        }
+        return self.write_records([record]) == 1
+
+    def forget(self, user_id: str, record_id: str) -> bool:
+        """Delete one record, only if it lives in this user's namespace."""
+        client = self._agentcore_client()
+        try:
+            record = client.get_memory_record(memoryId=self._memory_id, memoryRecordId=record_id)
+            namespaces = (record.get("memoryRecord") or {}).get("namespaces") or []
+            # The service returns namespaces as "/user/{id}/memory/".
+            base = derive_long_term_namespace(user_id).strip("/")
+            if not any(
+                ns.strip("/") == base or ns.strip("/").startswith(base + "/") for ns in namespaces
+            ):
+                logger.warning("Refusing to delete a memory outside the user's namespace")
+                return False
+            client.delete_memory_record(memoryId=self._memory_id, memoryRecordId=record_id)
+            return True
+        except Exception:  # noqa: BLE001
+            logger.error("Forget failed", exc_info=True)
+            return False
+
+
+def events_to_messages(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Convert newest-first events into oldest-first alternating messages."""
+    messages: list[dict[str, Any]] = []
+    for event in reversed(events):
+        for item in event.get("payload") or []:
+            conv = item.get("conversational") if isinstance(item, dict) else None
+            if not conv:
+                continue
+            role = {"USER": "user", "ASSISTANT": "assistant"}.get(str(conv.get("role", "")).upper())
+            text = ((conv.get("content") or {}).get("text") or "").strip()
+            if not role or not text:
+                continue
+            if messages and messages[-1]["role"] == role:
+                messages[-1]["content"][0]["text"] += "\n\n" + text
+            else:
+                messages.append({"role": role, "content": [{"text": text}]})
+    # Bedrock requires the conversation to start with a user turn, and the
+    # caller appends the new user turn, so history must end on the assistant.
+    while messages and messages[0]["role"] != "user":
+        messages.pop(0)
+    while messages and messages[-1]["role"] != "assistant":
+        messages.pop()
+    return messages

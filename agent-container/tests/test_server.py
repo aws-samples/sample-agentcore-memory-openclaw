@@ -9,7 +9,8 @@ import json
 import pytest
 
 from gp_agent import server
-from gp_agent.bedrock import ConverseAgent, build_system_blocks, build_user_content_blocks
+from gp_agent import bedrock
+from gp_agent.bedrock import StrandsAgent, build_user_content_blocks, final_text
 from gp_agent.persona import build_system_prompt, load_base_persona
 
 
@@ -83,11 +84,6 @@ def test_shipped_persona_is_general_purpose():
 
 
 # --- Bedrock adapter ---------------------------------------------------------------
-def test_system_blocks_cache_point_toggle():
-    assert build_system_blocks("s", enable_prompt_cache=True)[-1] == {"cachePoint": {"type": "default"}}
-    assert build_system_blocks("s", enable_prompt_cache=False) == [{"text": "s"}]
-
-
 def test_user_content_blocks_decode_images_and_skip_bad_ones():
     good = base64.b64encode(b"png-bytes").decode()
     blocks = build_user_content_blocks(
@@ -101,37 +97,46 @@ def test_user_content_blocks_decode_images_and_skip_bad_ones():
     ]
 
 
-class _Bedrock:
-    def __init__(self, text="ok", fail=False):
-        self.calls = []
-        self.text = text
-        self.fail = fail
+class _FakeCore:
+    """Stands in for strands.Agent: records construction and the prompt."""
 
-    def converse(self, **kwargs):
-        self.calls.append(kwargs)
-        if self.fail:
-            raise RuntimeError("throttled")
-        return {"output": {"message": {"content": [{"text": self.text}]}}}
+    instances = []
 
+    def __init__(self, *, model, system_prompt, tools, callback_handler, messages=None):
+        self.model, self.system_prompt, self.tools = model, system_prompt, tools
+        self.messages = messages
+        self.callback_handler = callback_handler
+        _FakeCore.instances.append(self)
 
-def test_converse_agent_process_and_errors():
-    client = _Bedrock("hi there")
-    agent = ConverseAgent("m1", enable_prompt_cache=True, client=client)
-    assert agent.process(system_prompt="S", message="hello") == "hi there"
-    call = client.calls[0]
-    assert call["modelId"] == "m1"
-    assert call["messages"][0]["content"] == [{"text": "hello"}]
-    with pytest.raises(RuntimeError):
-        ConverseAgent("m", enable_prompt_cache=False, client=_Bedrock(fail=True)).process(
-            system_prompt="S", message="x"
-        )
+    def __call__(self, prompt):
+        self.prompt = prompt
+        if self.messages is not None:
+            self.messages.append({"role": "user", "content": prompt})  # strands mutates history
+
+        class _Result:
+            message = {"role": "assistant", "content": [{"reasoningContent": {}}, {"text": " hi "}, {"text": "there"}]}
+
+        return _Result()
 
 
-def test_converse_agent_extraction_never_raises():
-    agent = ConverseAgent("m", enable_prompt_cache=False, client=_Bedrock(fail=True))
-    assert agent.extract_schedule_directives(user_message="u", assistant_reply="a", now_iso="t") == []
-    ok = ConverseAgent("m", enable_prompt_cache=False,
-                       client=_Bedrock('{"schedules": [{"expr": "rate(1 days)", "task": "x"}]}'))
-    assert ok.extract_schedule_directives(user_message="u", assistant_reply="a", now_iso="t") == [
-        {"expr": "rate(1 days)", "task": "x"}
-    ]
+def test_final_text_joins_text_blocks_only():
+    assert final_text({"content": [{"toolUse": {}}, {"text": "a"}, {"text": "b "}]}) == "a\nb"
+    assert final_text(None) == ""
+
+
+def test_strands_agent_chat_and_reminder(monkeypatch):
+    monkeypatch.setenv("AWS_REGION", "us-west-2")
+    monkeypatch.setattr(bedrock, "StrandsAgentCore", _FakeCore)
+    _FakeCore.instances.clear()
+    agent = StrandsAgent("model-1", enable_prompt_cache=True)
+    history = [{"role": "user", "content": [{"text": "q"}]}, {"role": "assistant", "content": [{"text": "a"}]}]
+    out = agent.chat(system_prompt="S", history=history, message="hello", tools=["t"])
+    assert out == "hi\nthere"
+    core = _FakeCore.instances[0]
+    assert core.system_prompt == "S" and core.tools == ["t"] and core.callback_handler is None
+    assert core.prompt == [{"text": "hello"}]
+    assert len(history) == 2  # caller's history is not mutated
+    assert core.model.get_config()["model_id"] == "model-1"
+    assert "temperature" not in core.model.get_config()
+    assert agent.compose_reminder(system_prompt="S", message="due") == "hi\nthere"
+    assert _FakeCore.instances[1].tools == []

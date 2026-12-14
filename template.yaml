@@ -13,6 +13,14 @@ Parameters:
     Default: us.anthropic.claude-haiku-4-5-20251001-v1:0
     Description: Bedrock model ID or inference profile for chat turns.
 
+  UserTimezone:
+    Type: String
+    Default: America/Los_Angeles
+    AllowedPattern: '^[A-Za-z]+(/[A-Za-z0-9_+-]+){0,2}$|^UTC$'
+    Description: >
+      The owner's IANA timezone. Andy is told the local time each turn and
+      reminders are scheduled in it (daylight saving handled by EventBridge).
+
   MemoryModelId:
     Type: String
     Default: us.amazon.nova-2-lite-v1:0
@@ -199,9 +207,15 @@ Resources:
                   - scheduler:UpdateSchedule
                   - scheduler:DeleteSchedule
                   - scheduler:GetSchedule
-                  - scheduler:ListSchedules
                 Resource:
                   - !Sub 'arn:aws:scheduler:${AWS::Region}:${AWS::AccountId}:schedule/${AWS::StackName}-cron/*'
+              # ListSchedules can't be scoped to a group (it authorizes on
+              # schedule/*/*); it returns names and states only, and the code
+              # always passes the reminder group and the user's name prefix.
+              - Sid: ListReminderSchedules
+                Effect: Allow
+                Action: scheduler:ListSchedules
+                Resource: !Sub 'arn:aws:scheduler:${AWS::Region}:${AWS::AccountId}:schedule/*/*'
               - Sid: PassCronSchedulerRole
                 Effect: Allow
                 Action: iam:PassRole
@@ -763,6 +777,7 @@ Resources:
         NetworkMode: PUBLIC
       EnvironmentVariables:
         MODEL_ID: !Ref ModelId
+        USER_TIMEZONE: !Ref UserTimezone
         MEMORY_ID: !GetAtt AgentCoreMemory.MemoryId
         USER_SETTINGS_TABLE: !Ref UserSettingsTable
         AWS_REGION: !Ref AWS::Region

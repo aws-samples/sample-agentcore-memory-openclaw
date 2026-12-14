@@ -70,6 +70,7 @@ PLATFORM="linux/arm64"
 MODEL_ID="${MODEL_ID:-us.anthropic.claude-haiku-4-5-20251001-v1:0}"
 # AgentCore Memory overrides accept Amazon Nova models (not Anthropic/Meta).
 MEMORY_MODEL_ID="${MEMORY_MODEL_ID:-us.amazon.nova-2-lite-v1:0}"
+USER_TIMEZONE="${USER_TIMEZONE:-America/Los_Angeles}"
 MEMORY_RECORD_EXPIRY_DAYS="${MEMORY_RECORD_EXPIRY_DAYS:-365}"
 EVENT_EXPIRY_DAYS="${EVENT_EXPIRY_DAYS:-30}"
 MONTHLY_BUDGET_LIMIT="${MONTHLY_BUDGET_LIMIT:-25}"
@@ -206,6 +207,7 @@ stage_deploy_stack() {
     --parameter-overrides \
       "ModelId=${MODEL_ID}" \
       "MemoryModelId=${MEMORY_MODEL_ID}" \
+      "UserTimezone=${USER_TIMEZONE}" \
       "MemoryRecordExpiryDays=${MEMORY_RECORD_EXPIRY_DAYS}" \
       "EventExpiryDays=${EVENT_EXPIRY_DAYS}" \
       "MonthlyBudgetLimit=${MONTHLY_BUDGET_LIMIT}" \
