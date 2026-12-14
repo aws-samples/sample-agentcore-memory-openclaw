@@ -5,7 +5,8 @@ it. It runs on Amazon Bedrock AgentCore and you talk to it over Signal.
 
 > Status: under construction. Phases 1–3 (core, Strands runtime, Signal
 > relay), the privacy core (vault, redaction) and the Google connectors
-> (Gmail, Calendar, Drive) are done; the web companion, vault and Google connectors are planned; see
+> (Gmail, Calendar, Drive) are done. Next: calendar invites and Drive sharing
+> behind the same approvals; see
 > [`docs/general-purpose-plan.md`](docs/general-purpose-plan.md).
 
 ## How it works
