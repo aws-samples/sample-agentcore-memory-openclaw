@@ -1,2 +1,3 @@
+# Runtime dependencies for the gp-agent container.
+# boto3 >= 1.40 includes the bedrock-agentcore data-plane service model.
 boto3>=1.40.0
-requests>=2.32.0

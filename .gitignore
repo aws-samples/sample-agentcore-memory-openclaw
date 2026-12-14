@@ -1,5 +1,4 @@
-# Local deployment configuration (contains the Telegram bot token secret).
-# Only .env.example (with placeholder values) should be committed.
+# Local deployment configuration. Only .env.example should be committed.
 .env
 .env.*
 !.env.example
@@ -28,9 +27,6 @@ build/
 *.egg-info/
 *.egg
 
-# Node (OpenClaw gateway / any local tooling)
-node_modules/
-
 # Editors / IDEs
 .vscode/
 .idea/
@@ -41,9 +37,8 @@ node_modules/
 *.log
 *.tmp
 
-# Local security-scan evidence (generated for the AppSec/OSPO review upload,
-# not part of the published sample). The curated write-ups in docs/ and the
-# root THREAT-MODEL/SECURITY files are tracked; the raw scanner dumps are not.
-security-scans/
-security-scans-bundle.zip
+# Build artifacts
 *.zip
+
+# Signal relay state (account keys) must never be committed
+signal-cli-config/

@@ -1,10 +1,9 @@
 """Property-based tests for memory-context assembly.
 
-Feature: openclaw-telegram-agentcore, Property 1: Memory context assembly
-ordering and capping.
+Property: memory context assembly ordering and capping.
 
-Exercises the pure :func:`server.assemble_memory_context` pipeline that the
-``server.py`` invocation lifecycle relies on (design "Memory Retrieval and
+Exercises the pure :func:`gp_agent.memory.assemble_memory_context` pipeline that the
+runtime relies on (design "Memory Retrieval and
 Context Assembly"). The properties below pin down the four guarantees the design
 makes about the assembled output:
 
@@ -20,17 +19,11 @@ Validates: Requirements 5.2, 5.3, 5.4
 
 from __future__ import annotations
 
-import os
-import sys
-
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
-# Make the container module (server.py) importable without packaging it.
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-from server import (  # noqa: E402  (path setup must precede the import)
-    MAX_MEMORIES_IN_CONTEXT,
+from gp_agent.config import MAX_MEMORIES_IN_CONTEXT
+from gp_agent.memory import (
     Confidence,
     MemoryContextRecord,
     assemble_memory_context,
@@ -46,7 +39,7 @@ _CONFIDENCES = st.sampled_from([Confidence.EXPLICIT, Confidence.INFERRED])
 # A small topic alphabet so conflicts (same topic, different confidence) occur
 # frequently rather than vanishingly rarely across generated inputs. The empty
 # string models a record with "no topic" (never conflicts).
-_TOPICS = st.sampled_from(["", "watering", "zone", "fertilizer", "soil", "light"])
+_TOPICS = st.sampled_from(["", "family", "work", "diet", "travel", "health"])
 
 
 @st.composite

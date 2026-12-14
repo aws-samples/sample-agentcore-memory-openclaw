@@ -1,0 +1,4 @@
+# Dependencies for the reminder (cron) Lambda.
+# boto3 >= 1.40 includes the bedrock-agentcore data-plane service model, which
+# the Lambda runtime's bundled boto3 may lack, so it is packaged with the code.
+boto3>=1.40.0
