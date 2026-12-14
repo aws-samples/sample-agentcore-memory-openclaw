@@ -166,3 +166,23 @@ def test_cron_nothing_due_yields_empty_text():
         {"user_id": "owner", "invocation_type": "cron"}
     )
     assert out["ok"] and out["text"] == "" and out["metadata"]["delivered"] is False
+
+
+def test_model_cannot_schedule_a_reminder_the_user_did_not_ask_for():
+    scheduler = FakeScheduler()
+    agent = FakeAgent(
+        reply='Try a lentil curry.\n[[SCHEDULE expr="at(2026-12-14T21:00:00)" task="dinner"]]',
+        extracted=[{"expr": "rate(1 days)", "task": "dinner"}],
+    )
+    out = _runtime(agent=agent, scheduler=scheduler).handle_invocation(
+        {"user_id": "owner", "message": "What should I cook for dinner tonight?"}
+    )
+    assert out["text"] == "Try a lentil curry."  # tag stripped
+    assert scheduler.created == [] and out["metadata"]["schedules_created"] == 0
+
+
+def test_reply_promising_a_reminder_does_not_trigger_extraction_alone():
+    scheduler = FakeScheduler()
+    agent = FakeAgent(reply="I'll remind you daily!", extracted=[{"expr": "rate(1 days)", "task": "x"}])
+    _runtime(agent=agent, scheduler=scheduler).handle_invocation({"user_id": "owner", "message": "thanks"})
+    assert scheduler.created == []

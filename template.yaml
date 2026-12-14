@@ -42,6 +42,16 @@ Parameters:
     MinLength: 1
     Description: Agent container image URI in your private ECR (set by scripts/deploy.sh).
 
+  CronCodeS3Bucket:
+    Type: String
+    MinLength: 3
+    Description: S3 bucket holding the reminder Lambda zip (set by scripts/deploy.sh).
+
+  CronCodeS3Key:
+    Type: String
+    MinLength: 1
+    Description: S3 key of the reminder Lambda zip; changes only when the code changes.
+
   DeploymentVersion:
     Type: String
     Default: '1'
@@ -766,7 +776,7 @@ Resources:
   # ----------------------------------------------------------------------------
   # Reminder (cron) Lambda
   # ----------------------------------------------------------------------------
-  # The inline code is a placeholder; scripts/deploy.sh uploads lambdas/cron/.
+  # Code is lambdas/cron/ plus a current boto3, zipped to S3 by deploy.sh.
   CronLambda:
     Type: AWS::Lambda::Function
     DependsOn: CronLogGroup
@@ -779,9 +789,8 @@ Resources:
       Timeout: 120
       MemorySize: 256
       Code:
-        ZipFile: |
-          def lambda_handler(event, context):
-              return {}
+        S3Bucket: !Ref CronCodeS3Bucket
+        S3Key: !Ref CronCodeS3Key
       Environment:
         Variables:
           AGENTCORE_RUNTIME_ARN: !GetAtt AgentCoreRuntime.AgentRuntimeArn

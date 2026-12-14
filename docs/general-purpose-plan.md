@@ -151,7 +151,7 @@ survives container freezes better than Strands' in-loop interrupts would.
     so the template carries the AWS defaults verbatim plus our rules.
   - Only Amazon Nova models are accepted here (tested Dec 2026: Claude and Llama are
     rejected as "not available in region"). We use **Nova 2 Lite**; chat stays on
-    Claude Haiku 4.5.
+    Claude Haiku 4.5 (Haiku 5.5 is ~10x cheaper but not yet enabled for this account).
 
   Plain built-in mode uses a model AWS doesn't name, and the docs say nothing about
   whether that data is used for training.

@@ -205,6 +205,8 @@ def parse_schedule_directives(text: str) -> tuple[str, list[dict[str, str]]]:
         task = (task_match.group(1).strip() if task_match else "") or "reminder"
         directives.append({"expr": expr, "task": task})
     cleaned = _SCHEDULE_TAG_RE.sub("", text)
+    # Drop code spans/fences the model wrapped around a tag, now left empty.
+    cleaned = re.sub(r"(?m)^[ \t]*`{1,3}[ \t]*`{0,3}[ \t]*$", "", cleaned)
     cleaned = re.sub(r"[ \t]+\n", "\n", cleaned)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
     return cleaned, directives

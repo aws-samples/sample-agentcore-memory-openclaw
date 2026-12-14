@@ -130,3 +130,12 @@ def test_scheduler_create_schedule_success_and_failure():
         group_name="g", invoker_arn="l", role_arn="r", client=_SchedClient(fail=True)
     )
     assert failing.create_schedule(user_id="o", schedule_expression="rate(1 days)", task="t") is False
+
+
+def test_parse_schedule_directives_removes_empty_fences_left_by_tags():
+    for wrapped in ('`[[SCHEDULE expr="rate(1 days)" task="x"]]`',
+                    '```\n[[SCHEDULE expr="rate(1 days)" task="x"]]\n```',
+                    '``[[SCHEDULE expr="rate(1 days)" task="x"]]``'):
+        cleaned, directives = parse_schedule_directives(f"Got it.\n\n{wrapped}\n\nSee you then!")
+        assert cleaned == "Got it.\n\nSee you then!", repr(cleaned)
+        assert len(directives) == 1

@@ -8,8 +8,9 @@
 #                      (it is over the 51,200-byte inline limit)
 #   3. ECR repository  create if missing (<STACK_NAME>-agent, scan on push)
 #   4. Build & push    linux/arm64 agent image, tagged with DEPLOYMENT_VERSION
-#   5. Stack           create or update the CloudFormation stack (waits)
-#   6. Lambda code     package lambdas/cron/ and upload it to <STACK_NAME>-cron
+#   5. Lambda code     zip lambdas/cron/ to S3, keyed by a hash of its sources
+#   6. Stack           create or update the CloudFormation stack (waits); the
+#                      template points the Lambda at that S3 object
 #
 # Configuration comes from the environment, then from .env at the repo root
 # (environment wins). See .env.example.
@@ -95,19 +96,23 @@ stage_prerequisites() {
   log "Region ${AWS_REGION} | Stack ${STACK_NAME} | Image ${IMAGE_URI}"
 }
 
-# Private bucket for CloudFormation templates (no public access, TLS only).
+# Private bucket for CloudFormation templates and Lambda code (no public
+# access, TLS only). Templates expire after 30 days; Lambda code is kept so a
+# rollback can always find the previous version.
 ensure_artifact_bucket() {
-  aws s3api head-bucket --bucket "$ARTIFACT_BUCKET" >/dev/null 2>&1 && return 0
-  log "Creating template bucket ${ARTIFACT_BUCKET}"
-  local location=()
-  [[ "$AWS_REGION" != "us-east-1" ]] && location=(--create-bucket-configuration "LocationConstraint=${AWS_REGION}")
-  aws s3api create-bucket --bucket "$ARTIFACT_BUCKET" --region "$AWS_REGION" "${location[@]}" >/dev/null \
-    && aws s3api put-public-access-block --bucket "$ARTIFACT_BUCKET" \
-         --public-access-block-configuration BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true \
+  if ! aws s3api head-bucket --bucket "$ARTIFACT_BUCKET" >/dev/null 2>&1; then
+    log "Creating artifact bucket ${ARTIFACT_BUCKET}"
+    local location=()
+    [[ "$AWS_REGION" != "us-east-1" ]] && location=(--create-bucket-configuration "LocationConstraint=${AWS_REGION}")
+    aws s3api create-bucket --bucket "$ARTIFACT_BUCKET" --region "$AWS_REGION" "${location[@]}" >/dev/null \
+      || fail "Template validation" "could not create ${ARTIFACT_BUCKET}."
+  fi
+  aws s3api put-public-access-block --bucket "$ARTIFACT_BUCKET" \
+       --public-access-block-configuration BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true \
     && aws s3api put-bucket-policy --bucket "$ARTIFACT_BUCKET" --policy "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Sid\":\"TLSOnly\",\"Effect\":\"Deny\",\"Principal\":\"*\",\"Action\":\"s3:*\",\"Resource\":[\"arn:aws:s3:::${ARTIFACT_BUCKET}\",\"arn:aws:s3:::${ARTIFACT_BUCKET}/*\"],\"Condition\":{\"Bool\":{\"aws:SecureTransport\":\"false\"}}}]}" \
     && aws s3api put-bucket-lifecycle-configuration --bucket "$ARTIFACT_BUCKET" \
-         --lifecycle-configuration '{"Rules":[{"ID":"expire","Status":"Enabled","Filter":{},"Expiration":{"Days":30}}]}' \
-    || fail "Template validation" "could not create ${ARTIFACT_BUCKET}."
+         --lifecycle-configuration '{"Rules":[{"ID":"expire-templates","Status":"Enabled","Filter":{"Prefix":"templates/"},"Expiration":{"Days":30}}]}' \
+    || fail "Template validation" "could not configure ${ARTIFACT_BUCKET}."
 }
 
 stage_validate_template() {
@@ -148,8 +153,37 @@ stage_build_and_push() {
     || fail "Build and push"
 }
 
+stage_package_lambda() {
+  log "==> [5/6] Packaging the reminder Lambda"
+  # Key by a hash of the sources: unchanged code keeps the same key, so
+  # CloudFormation leaves the function alone; changed code gets a new key.
+  local hash
+  hash="$(cat "${CRON_SRC_DIR}/handler.py" "${CRON_SRC_DIR}/requirements.txt" | shasum -a 256 | cut -c1-16)"
+  CRON_CODE_KEY="lambda/cron/${hash}.zip"
+  if aws s3api head-object --bucket "$ARTIFACT_BUCKET" --key "$CRON_CODE_KEY" >/dev/null 2>&1; then
+    log "Unchanged (${CRON_CODE_KEY})."
+    return 0
+  fi
+
+  local build_dir zip_file
+  build_dir="$(mktemp -d)"
+  zip_file="$(mktemp -u).zip"
+  # The Lambda runtime's bundled boto3 may predate the bedrock-agentcore
+  # service model, so package a current one (pure Python, any platform).
+  if python3 -m pip install --quiet --target "$build_dir" -r "${CRON_SRC_DIR}/requirements.txt" >&2 \
+      && cp "${CRON_SRC_DIR}/handler.py" "$build_dir/" \
+      && ( cd "$build_dir" && zip -qr "$zip_file" . -x '*.pyc' -x '*/__pycache__/*' ) \
+      && aws s3 cp "$zip_file" "s3://${ARTIFACT_BUCKET}/${CRON_CODE_KEY}" --region "$AWS_REGION" --only-show-errors; then
+    rm -rf "$build_dir" "$zip_file"
+    log "Uploaded ${CRON_CODE_KEY}."
+  else
+    rm -rf "$build_dir" "$zip_file"
+    fail "Lambda packaging"
+  fi
+}
+
 stage_deploy_stack() {
-  log "==> [5/6] Deploying stack ${STACK_NAME} (this waits for completion)"
+  log "==> [6/6] Deploying stack ${STACK_NAME} (this waits for completion)"
   # A first create that failed leaves ROLLBACK_COMPLETE, which can't be
   # updated. It has no live resources (only Retain ones survive), so delete it.
   local status
@@ -178,28 +212,10 @@ stage_deploy_stack() {
       "AlertEmail=${ALERT_EMAIL}" \
       "LogRetentionDays=${LOG_RETENTION_DAYS}" \
       "DeploymentVersion=${DEPLOYMENT_VERSION}" \
-      "ContainerImageUri=${IMAGE_URI}" >&2 \
+      "ContainerImageUri=${IMAGE_URI}" \
+      "CronCodeS3Bucket=${ARTIFACT_BUCKET}" \
+      "CronCodeS3Key=${CRON_CODE_KEY}" >&2 \
     || fail "Stack deploy" "see the CloudFormation console events for ${STACK_NAME}."
-}
-
-stage_package_lambda() {
-  log "==> [6/6] Uploading reminder Lambda code"
-  local build_dir zip_file
-  build_dir="$(mktemp -d)"
-  zip_file="$(mktemp -u).zip"
-
-  # The Lambda runtime's bundled boto3 may predate the bedrock-agentcore
-  # service model, so package a current one (pure Python, any platform).
-  python3 -m pip install --quiet --target "$build_dir" \
-    -r "${CRON_SRC_DIR}/requirements.txt" >&2 \
-    || fail "Lambda packaging" "pip install failed."
-  cp "${CRON_SRC_DIR}/handler.py" "$build_dir/"
-  ( cd "$build_dir" && zip -qr "$zip_file" . -x '*.pyc' -x '*/__pycache__/*' ) \
-    || fail "Lambda packaging" "zip failed."
-  aws lambda update-function-code --function-name "${STACK_NAME}-cron" \
-    --zip-file "fileb://${zip_file}" --region "$AWS_REGION" >/dev/null \
-    || { rm -rf "$build_dir" "$zip_file"; fail "Lambda packaging" "update-function-code failed."; }
-  rm -rf "$build_dir" "$zip_file"
 }
 
 main() {
@@ -208,8 +224,8 @@ main() {
   stage_validate_template
   stage_ecr_repository
   stage_build_and_push
-  stage_deploy_stack
   stage_package_lambda
+  stage_deploy_stack
   log "Done. Stack outputs:"
   aws cloudformation describe-stacks --stack-name "$STACK_NAME" --region "$AWS_REGION" \
     --query 'Stacks[0].Outputs[].[OutputKey,OutputValue]' --output table >&2

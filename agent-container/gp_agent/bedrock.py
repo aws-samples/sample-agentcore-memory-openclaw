@@ -22,6 +22,12 @@ from .scheduling import (
 
 logger = logging.getLogger("gp_agent.bedrock")
 
+# Token caps. Claude Haiku 5.5 thinks by default and thinking counts toward
+# maxTokens, so even short outputs (reminders, schedule extraction) need room.
+# No temperature/topP/topK: Haiku 5.5 rejects non-default sampling values.
+_CHAT_MAX_TOKENS = 8192
+_SHORT_MAX_TOKENS = 2048
+
 # Supported attachment media types -> Converse image.format.
 IMAGE_FORMAT_BY_MEDIA_TYPE = {
     "image/jpeg": "jpeg",
@@ -132,7 +138,7 @@ class ConverseAgent:
                     system_prompt, enable_prompt_cache=self._enable_prompt_cache
                 ),
                 messages=[{"role": "user", "content": content}],
-                inferenceConfig={"maxTokens": 4096},
+                inferenceConfig={"maxTokens": _CHAT_MAX_TOKENS},
             )
             return _response_text(response)
         except Exception as exc:  # noqa: BLE001 — surface as an agent error.
@@ -158,7 +164,7 @@ class ConverseAgent:
                     system_prompt, enable_prompt_cache=self._enable_prompt_cache
                 ),
                 messages=[{"role": "user", "content": [{"text": message}]}],
-                inferenceConfig={"maxTokens": 512, "temperature": 0.4},
+                inferenceConfig={"maxTokens": _SHORT_MAX_TOKENS},
             )
             return _response_text(response).strip()
         except Exception as exc:  # noqa: BLE001
@@ -179,7 +185,7 @@ class ConverseAgent:
                 modelId=self._model_id,
                 system=[{"text": SCHEDULE_EXTRACTION_SYSTEM_PROMPT}],
                 messages=[{"role": "user", "content": [{"text": prompt}]}],
-                inferenceConfig={"maxTokens": 512, "temperature": 0.0},
+                inferenceConfig={"maxTokens": _SHORT_MAX_TOKENS},
             )
             raw = _response_text(response)
         except Exception:  # noqa: BLE001

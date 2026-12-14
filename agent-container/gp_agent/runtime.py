@@ -182,12 +182,13 @@ class AgentRuntime:
                 },
             }
 
-        response_text, schedules_created = self._apply_schedule_directives(user_id, response_text)
-        if (
-            schedules_created == 0
-            and self._scheduler is not None
-            and (has_scheduling_intent(message) or has_scheduling_intent(response_text))
-        ):
+        # Reminders are only created when the user's own message asks for one;
+        # the model alone (or text it was shown) can never schedule anything.
+        user_asked = has_scheduling_intent(message)
+        response_text, schedules_created = self._apply_schedule_directives(
+            user_id, response_text, allowed=user_asked
+        )
+        if schedules_created == 0 and self._scheduler is not None and user_asked:
             schedules_created += self._extract_and_create_schedules(
                 user_id=user_id, user_message=message, assistant_reply=response_text
             )
@@ -218,11 +219,15 @@ class AgentRuntime:
             },
         }
 
-    def _apply_schedule_directives(self, user_id: str, response_text: str) -> tuple[str, int]:
-        """Create reminders from ``[[SCHEDULE]]`` tags; always strip the tags."""
+    def _apply_schedule_directives(
+        self, user_id: str, response_text: str, *, allowed: bool = True
+    ) -> tuple[str, int]:
+        """Create reminders from ``[[SCHEDULE]]`` tags when allowed; always strip them."""
         cleaned, directives = parse_schedule_directives(response_text)
         created = 0
-        if directives:
+        if directives and not allowed:
+            logger.warning("Ignoring %d unrequested reminder tag(s)", len(directives))
+        elif directives:
             if self._scheduler is None:
                 logger.warning(
                     "Agent requested %d reminder(s) but scheduling is not configured",
