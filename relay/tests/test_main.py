@@ -183,7 +183,7 @@ def test_vault_commands_never_reach_andy(caplog, monkeypatch):
     assert "482913" not in caplog.text and "123-45-6789" not in caplog.text
     # The reveal is deleted after two minutes.
     delay, fn, args = timers[0]
-    assert delay == 120
+    assert 119 < delay <= 120
     fn(*args)
     assert relay.api.deleted == (OWNER, 1700000000001)
 
@@ -222,3 +222,43 @@ def test_notices_go_out_verbatim_as_separate_plain_messages():
     relay.handle_event(_event("send bob the maths"))
     assert [t for _, t in relay.api.sent] == ["Ready for your **✅**.", "📨 Reply ✅ to send:\n\nTo: bob@example.com\n\n5*3*2 = 30"]
     assert sent_styles == [True, False]
+
+
+def test_reveal_deletes_survive_a_restart(tmp_path, monkeypatch):
+    import relay.main as main_mod
+
+    timers = []
+
+    class FakeTimer:
+        def __init__(self, delay, fn, args):
+            timers.append((delay, fn, args))
+            self.daemon = False
+
+        def start(self):
+            pass
+
+    monkeypatch.setattr(main_mod.threading, "Timer", FakeTimer)
+    path = str(tmp_path / "pending.json")
+    relay = _relay()
+    relay.pending_deletes_path = path
+    relay.vault_admin = FakeVault({"ok": True, "value": "123-45-6789"})
+    relay.handle_event(_event("/vault reveal SSN 482913"))
+    assert "123-45-6789" not in open(path).read()  # only who and which message
+
+    # The task restarts before the timer fires: the new relay deletes it.
+    restarted = _relay()
+    restarted.pending_deletes_path = path
+    restarted.resume_pending_deletes()
+    delay, fn, args = timers[-1]
+    assert 0 < delay <= 120
+    fn(*args)
+    assert restarted.api.deleted == (OWNER, 1700000000001)
+    assert json.load(open(path)) == []
+
+    # Nothing left to resume, and a missing or broken file is harmless.
+    count = len(timers)
+    restarted.resume_pending_deletes()
+    open(path, "w").write("not json")
+    restarted.resume_pending_deletes()
+    _relay().resume_pending_deletes()
+    assert len(timers) == count

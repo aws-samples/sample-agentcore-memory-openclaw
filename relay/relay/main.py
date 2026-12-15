@@ -73,6 +73,7 @@ class Relay:
         profile_name: str = "Andy",
         vault_store: Optional[VaultClient] = None,
         vault_admin: Optional[VaultClient] = None,
+        pending_deletes_path: Optional[str] = None,
     ) -> None:
         self.api = signal_api
         self.agentcore = agentcore
@@ -93,6 +94,11 @@ class Relay:
         self.last_socket_activity = 0.0
         self.stop = threading.Event()
         self._recent: deque[tuple[str, int]] = deque(maxlen=200)
+        # Revealed vault values still to delete, saved to a file (on the
+        # encrypted Signal volume) so a restart doesn't leave one in the chat.
+        self.pending_deletes_path = pending_deletes_path
+        self._pending_deletes: list[dict[str, Any]] = []
+        self._pending_lock = threading.Lock()
 
     # -- setup -------------------------------------------------------------------
     def wait_for_account(self, timeout: float = 300.0) -> str:
@@ -192,17 +198,55 @@ class Relay:
         # Plain text: a revealed value must not be mangled by text styles.
         timestamp = self.api.send(self.account, message.reply_to, format_vault_reply(command, result), styled=False)
         if command.op == "reveal" and result.get("ok") and timestamp:
-            timer = threading.Timer(
-                REVEAL_DELETE_SECONDS, self._delete_quietly, args=(message.reply_to, timestamp)
-            )
-            timer.daemon = True
-            timer.start()
+            self._schedule_delete(message.reply_to, timestamp, time.time() + REVEAL_DELETE_SECONDS)
+
+    # -- deleting revealed values ---------------------------------------------------
+    def _schedule_delete(self, recipient: str, timestamp: int, due: float, save: bool = True) -> None:
+        if save:
+            with self._pending_lock:
+                self._pending_deletes.append({"to": recipient, "ts": timestamp, "due": due})
+                self._save_pending_deletes()
+        timer = threading.Timer(max(0.0, due - time.time()), self._delete_quietly, args=(recipient, timestamp))
+        timer.daemon = True
+        timer.start()
 
     def _delete_quietly(self, recipient: str, timestamp: int) -> None:
         try:
             self.api.remote_delete(self.account, recipient, timestamp)
         except SignalApiError as exc:
             logger.warning("Could not delete a revealed value: %s", exc)
+        with self._pending_lock:
+            self._pending_deletes = [d for d in self._pending_deletes if d["ts"] != timestamp]
+            self._save_pending_deletes()
+
+    def _save_pending_deletes(self) -> None:
+        if not self.pending_deletes_path:
+            return
+        try:
+            tmp = self.pending_deletes_path + ".tmp"
+            with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+                json.dump(self._pending_deletes, f)
+            os.replace(tmp, self.pending_deletes_path)
+        except OSError as exc:
+            logger.warning("Could not save pending deletes: %s", type(exc).__name__)
+
+    def resume_pending_deletes(self) -> None:
+        """After a restart: delete revealed values whose time has come (or wait for it)."""
+        if not self.pending_deletes_path:
+            return
+        try:
+            with open(self.pending_deletes_path) as f:
+                pending = [d for d in json.load(f) if {"to", "ts", "due"} <= d.keys()]
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError, AttributeError, TypeError) as exc:
+            logger.warning("Could not read pending deletes: %s", type(exc).__name__)
+            return
+        with self._pending_lock:
+            self._pending_deletes = pending
+        logger.info("Resuming %d pending delete(s) of revealed values", len(pending))
+        for d in pending:
+            self._schedule_delete(d["to"], d["ts"], d["due"], save=False)
 
     def answer(self, message: InboundMessage) -> tuple[str, list[str]]:
         images = []
@@ -316,6 +360,7 @@ class Relay:
         self.refresh_allowlist()
         if self.profile_name:
             self.api.set_profile_name(self.account, self.profile_name)
+        self.resume_pending_deletes()
         threads = [
             threading.Thread(target=loop, name=loop.__name__, daemon=True)
             for loop in (self.receiver_loop, self.worker_loop, self.outbound_loop, self.heartbeat_loop)
@@ -364,6 +409,7 @@ def main() -> None:
         stack_name=os.environ.get("STACK_NAME", "gp-agent"),
         timezone_name=os.environ.get("USER_TIMEZONE", "America/Los_Angeles"),
         profile_name=os.environ.get("SIGNAL_PROFILE_NAME", "Andy"),
+        pending_deletes_path=os.environ.get("PENDING_DELETES_FILE"),
     )
     lambda_client = boto3.client("lambda", region_name=region, config=Config(read_timeout=20))
     if os.environ.get("VAULT_STORE_FUNCTION"):

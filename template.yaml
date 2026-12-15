@@ -1792,6 +1792,11 @@ Resources:
             - {Name: SIGNAL_API_URL, Value: 'http://127.0.0.1:8080'}
             - {Name: VAULT_STORE_FUNCTION, Value: !Ref VaultStoreFunction}
             - {Name: VAULT_ADMIN_FUNCTION, Value: !Ref VaultAdminFunction}
+            - {Name: PENDING_DELETES_FILE, Value: /signal-data/relay-pending-deletes.json}
+          # Only for the pending-deletes file (revealed vault values to delete
+          # after a restart); the relay never touches signal-cli's own files.
+          MountPoints:
+            - {SourceVolume: signal-data, ContainerPath: /signal-data}
           LogConfiguration:
             LogDriver: awslogs
             Options:

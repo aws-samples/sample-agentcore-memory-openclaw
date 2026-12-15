@@ -209,7 +209,9 @@ reach the model or memory):
   `/vault delete <label> <PIN>`, `/vault pin <new>` / `<old> <new>`.
 - PIN: 6–12 digits, PBKDF2-SHA256 (310k iterations, random salt); 5 wrong
   PINs lock the vault for an hour.
-- A revealed value is remote-deleted from the chat after 2 minutes.
+- A revealed value is remote-deleted from the chat after 2 minutes. The
+  pending delete is saved on the encrypted Signal volume, so a relay restart
+  still deletes it (late, if the relay was down when it was due).
 
 **Audit:** email on every reveal and on 2+ wrong PINs in 15 minutes
 (CloudWatch metric filters on the vault-admin log); CloudTrail records every
