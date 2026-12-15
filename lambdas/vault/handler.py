@@ -29,6 +29,7 @@ import time
 from typing import Any, Optional
 
 import boto3
+from botocore.exceptions import ClientError
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
@@ -87,6 +88,10 @@ def hash_pin(pin: str, salt: bytes, iterations: int) -> bytes:
     return hashlib.pbkdf2_hmac("sha256", pin.encode(), salt, iterations)
 
 
+class LabelTaken(Exception):
+    pass
+
+
 # -- storage ------------------------------------------------------------------------
 class Vault:
     def __init__(self, table: Any, kms: Any, key_id: str, now=time.time) -> None:
@@ -119,8 +124,10 @@ class Vault:
             EncryptionContext={"user_id": user_id, "label": item["label"]},
         )["Plaintext"].decode()
 
-    def _put(self, user_id: str, label: str, kind: str, value: str) -> None:
-        self.table.put_item(Item={
+    def _put(self, user_id: str, label: str, kind: str, value: str, *, overwrite: bool = True) -> None:
+        extra = {} if overwrite else {"ConditionExpression": "attribute_not_exists(#i)",
+                                      "ExpressionAttributeNames": {"#i": "item"}}
+        self.table.put_item(**extra, Item={
             "user_id": user_id,
             "item": f"secret#{label}",
             "label": label,
@@ -134,28 +141,37 @@ class Vault:
     def store(self, user_id: str, items: list[dict[str, str]]) -> list[str]:
         existing = self._items(user_id)
         taken = {i["label"] for i in existing}
+        known: dict[tuple[str, str], str] = {}  # (kind, value) -> label, decrypted lazily
+        decrypted_kinds: set[str] = set()
         labels = []
         for entry in items:
             kind, value = str(entry["kind"]), str(entry["value"])[:MAX_VALUE_CHARS]
             if not LABEL_RE.match(kind) or not value:
                 raise ValueError("invalid item")
-            label = None
-            for item in existing:
-                if item["kind"] == kind and self._decrypt(user_id, item) == value:
-                    label = item["label"]
-                    break
+            if kind not in decrypted_kinds:
+                for item in existing:
+                    if item["kind"] == kind:
+                        known[(kind, self._decrypt(user_id, item))] = item["label"]
+                decrypted_kinds.add(kind)
+            label = known.get((kind, value))
             if label is None:
                 label = next_label(base_label(kind, value), taken)
                 self._put(user_id, label, kind, value)
                 taken.add(label)
-                existing.append({"label": label, "kind": kind, "ciphertext": self._encrypt(user_id, label, value)})
+                known[(kind, value)] = label
             labels.append(label)
         return labels
 
     def add(self, user_id: str, label: str, value: str) -> str:
         if not LABEL_RE.match(label) or not value:
             raise ValueError("invalid label or value")
-        self._put(user_id, label, "note", value[:MAX_VALUE_CHARS])
+        # Never replace an existing secret: that would be a delete without the PIN.
+        try:
+            self._put(user_id, label, "note", value[:MAX_VALUE_CHARS], overwrite=False)
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                raise LabelTaken() from None
+            raise
         return label
 
     def list(self, user_id: str) -> list[dict[str, str]]:
@@ -266,6 +282,8 @@ def handle(event: dict[str, Any], vault: Vault, allowed_ops: set[str]) -> dict[s
         if op == "delete":
             error = vault.delete(user_id, str(event.get("label", "")), str(event.get("pin", "")))
             return {"ok": error is None, **({"error": error} if error else {})}
+    except LabelTaken:
+        return {"ok": False, "error": "LABEL_TAKEN"}
     except ValueError:
         return {"ok": False, "error": "INVALID_INPUT"}
     return {"ok": False, "error": "UNKNOWN_OP"}

@@ -25,7 +25,6 @@ from hypothesis import strategies as st
 from gp_agent.memory import (
     MEMORY_SEGMENT,
     NAMESPACE_ROOT,
-    user_id_from_namespace,
     derive_long_term_namespace,
 )
 
@@ -78,7 +77,6 @@ def test_namespace_matches_pattern(user_id):
     # For a well-formed (no-"/") user id there are exactly three segments and the
     # middle one is the user id itself.
     assert parts[1:-1] == [user_id]
-    assert user_id_from_namespace(namespace) == user_id
 
 
 @given(user_id_a=_USER_IDS, user_id_b=_USER_IDS)

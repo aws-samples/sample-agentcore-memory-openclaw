@@ -50,16 +50,6 @@ class StateStore:
             "expires_at": int(self._now()) + ttl,
         })
 
-    def get_pending(self, user_id: str) -> Optional[dict[str, Any]]:
-        try:
-            item = self._table.get_item(Key={"pk": f"pending#{user_id}"}, ConsistentRead=True).get("Item")
-        except Exception:  # noqa: BLE001
-            logger.warning("Could not read the pending action", exc_info=True)
-            return None
-        if not item or int(item.get("expires_at", 0)) < self._now():
-            return None
-        return {"kind": item["kind"], "data": json.loads(item["data"])}
-
     def take_pending(self, user_id: str) -> Optional[dict[str, Any]]:
         """Delete and return the pending action, atomically (approve once)."""
         try:

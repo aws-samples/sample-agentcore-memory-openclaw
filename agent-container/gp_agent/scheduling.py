@@ -76,11 +76,6 @@ def derive_schedule_name(user_id: str, task: str, schedule_expression: str) -> s
 _EXPR_RE = re.compile(r"^(at|rate|cron)\((.+)\)$", re.IGNORECASE)
 
 
-def is_valid_schedule_expression(expr: str) -> bool:
-    """Cheap shape check: ``at(...)``, ``rate(...)`` or ``cron(...)`` only."""
-    return bool(_EXPR_RE.match((expr or "").strip()))
-
-
 def validate_schedule_expression(expr: str, *, now: datetime) -> Optional[str]:
     """Return an error message, or ``None`` when ``expr`` is usable.
 
@@ -99,8 +94,15 @@ def validate_schedule_expression(expr: str, *, now: datetime) -> Optional[str]:
             return "at() needs a local time formatted YYYY-MM-DDTHH:MM:SS."
         if when <= now:
             return "That time is in the past; pick a future time."
-    elif kind == "cron" and len(inner.split()) != 6:
-        return "cron() needs six fields: minutes hours day-of-month month day-of-week year."
+    elif kind == "cron":
+        fields = inner.split()
+        if len(fields) != 6:
+            return "cron() needs six fields: minutes hours day-of-month month day-of-week year."
+        # Each fire is a model call: no more than one per hour.
+        if not fields[0].isdigit() or fields[1] == "*" or "/" in fields[1]:
+            return "Recurring reminders can fire at most once an hour; use fixed minutes and hours."
+    elif kind == "rate" and not re.fullmatch(r"\d+\s+(hours?|days?)", inner, re.IGNORECASE):
+        return "rate() must be in hours or days, e.g. rate(1 day)."
     return None
 
 
@@ -128,7 +130,11 @@ def build_create_schedule_kwargs(
         "FlexibleTimeWindow": {"Mode": "OFF"},
         # Fired one-off at(...) schedules never auto-delete otherwise.
         "ActionAfterCompletion": "DELETE",
-        "Target": {"Arn": invoker_arn, "RoleArn": role_arn, "Input": json.dumps(payload)},
+        "Target": {
+            "Arn": invoker_arn, "RoleArn": role_arn, "Input": json.dumps(payload),
+            # A failed fire is retried briefly; a reminder hours late is noise.
+            "RetryPolicy": {"MaximumRetryAttempts": 3, "MaximumEventAgeInSeconds": 900},
+        },
     }
 
 
@@ -176,25 +182,6 @@ def interpret_cron_response(text: str) -> str:
     if stripped.strip(".!\"' ").upper() == NOTHING_DUE_SENTINEL:
         return ""
     return stripped
-
-
-# =============================================================================
-# Intent gates (pure)
-# =============================================================================
-# Reminders and memory edits are only allowed when the USER asked for them in
-# their own recent messages, never on the model's or a tool result's say-so.
-_SCHEDULING_INTENT_KEYWORDS = (
-    "remind", "reminder", "schedule", "every day", "every morning", "every night",
-    "every week", "each day", "each week", "daily", "weekly", "nightly",
-    "recurring", "wake me", "nudge", "notify", "alert me", "ping me",
-    "minutes from now", "hours from now", "in a few minutes", "cancel",
-)
-
-
-def has_scheduling_intent(text: str) -> bool:
-    """Whether the user's text asks to create, list or cancel a reminder."""
-    lowered = (text or "").lower()
-    return any(keyword in lowered for keyword in _SCHEDULING_INTENT_KEYWORDS)
 
 
 # =============================================================================

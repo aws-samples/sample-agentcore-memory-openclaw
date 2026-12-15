@@ -22,7 +22,6 @@ from gp_agent.scheduling import (
     build_cron_nudge_prompt,
     derive_schedule_name,
     interpret_cron_response,
-    is_valid_schedule_expression,
     task_from_schedule_name,
     validate_schedule_expression,
 )
@@ -58,19 +57,11 @@ def test_create_schedule_kwargs_payload_targets_cron_lambda():
 
 
 @pytest.mark.parametrize(
-    "expr,ok",
-    [("at(2026-12-15T09:00:00)", True), ("rate(1 days)", True), ("cron(0 9 * * ? *)", True),
-     ("tomorrow", False), ("cron(0 9", False), ("", False)],
-)
-def test_is_valid_schedule_expression(expr, ok):
-    assert is_valid_schedule_expression(expr) is ok
-
-
-@pytest.mark.parametrize(
     "expr,error",
     [("at(2026-12-14T12:30:00)", None), ("at(2026-12-14T11:59:00)", "past"),
      ("at(2026-12-14 12:30)", "YYYY"), ("cron(0 9 ? * MON-FRI *)", None), ("cron(0 9 * *)", "six"),
-     ("rate(1 days)", None), ("tomorrow", "Use")],
+     ("rate(1 days)", None), ("tomorrow", "Use"), ("rate(5 minutes)", "hours or days"),
+     ("cron(* 9 ? * * *)", "once an hour"), ("cron(0 */1 ? * * *)", "once an hour"), ("cron(0 * ? * * *)", "once an hour")],
 )
 def test_validate_schedule_expression_uses_local_now(expr, error):
     result = validate_schedule_expression(expr, now=NOW)

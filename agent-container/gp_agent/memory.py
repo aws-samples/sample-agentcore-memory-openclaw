@@ -12,16 +12,13 @@ Both strategies write to ``user/{actorId}/memory``. Retrieval uses
 ``namespacePath`` rather than ``namespace``: ``namespace`` matches only the exact
 value, so a strategy nested deeper would be silently omitted.
 
-Custom metadata keys are filterable server-side only when declared as
-``IndexedKeys`` on the memory resource (see ``template.yaml``); AgentCore applies
-those filters BEFORE the vector search. Filtering on a non-indexed key raises
-``ValidationException``, so such keys are filtered in-process instead.
+Explicit "remember" records carry ``category`` / ``sensitivity`` metadata
+(declared as ``IndexedKeys`` on the memory resource in ``template.yaml``).
 """
 
 from __future__ import annotations
 
 import json
-
 import logging
 import uuid
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
@@ -40,14 +37,9 @@ MEMORY_SEGMENT = "memory"
 
 # --- Metadata keys (keep in sync with IndexedKeys in template.yaml) ----------------
 META_CATEGORY = "category"
-META_ENTITY = "entity"
 META_SENSITIVITY = "sensitivity"
-INDEXED_METADATA_KEYS = frozenset({META_CATEGORY, META_ENTITY, META_SENSITIVITY})
-# STRINGLIST keys use CONTAINS (list membership) in server-side filters.
-STRINGLIST_METADATA_KEYS = frozenset({META_ENTITY})
 # Reserved prefix AgentCore adds to its own metadata keys on stored records.
 RESERVED_METADATA_PREFIX = "x-amz-agentcore-memory-"
-RESERVED_CREATED_AT_KEY = "x-amz-agentcore-memory-createdAt"
 
 
 def derive_long_term_namespace(user_id: str) -> str:
@@ -63,33 +55,6 @@ def derive_long_term_namespace(user_id: str) -> str:
         ``user/{user_id}/memory``.
     """
     return f"{NAMESPACE_ROOT}/{user_id}/{MEMORY_SEGMENT}"
-
-
-def derive_long_term_namespace_path(user_id: str) -> str:
-    """Return the ``namespacePath`` covering all of a user's long-term records.
-
-    Args:
-        user_id: The validated internal user id.
-
-    Returns:
-        ``user/{user_id}/memory``.
-    """
-    return derive_long_term_namespace(user_id)
-
-
-def user_id_from_namespace(namespace: str) -> str:
-    """Extract the owning user id from a namespace (inverse of the derivation).
-
-    Args:
-        namespace: A ``user/{user_id}/...`` namespace string.
-
-    Returns:
-        The user id, or ``""`` when the namespace does not follow the convention.
-    """
-    parts = (namespace or "").split("/")
-    if len(parts) >= 3 and parts[0] == NAMESPACE_ROOT:
-        return parts[1]
-    return ""
 
 
 # =============================================================================
@@ -154,80 +119,6 @@ def flatten_metadata(metadata: Optional[dict[str, Any]]) -> dict[str, Any]:
     return flat
 
 
-def build_event_metadata(values: dict[str, Any]) -> dict[str, dict[str, str]]:
-    """Build ``CreateEvent`` metadata (``stringValue`` only).
-
-    Note: event metadata is NOT encrypted with the customer-managed KMS key, so
-    never put sensitive values here.
-
-    Args:
-        values: Plain ``{key: value}`` pairs; lists, dicts and empties are dropped.
-
-    Returns:
-        The metadata map accepted by ``CreateEvent``.
-    """
-    out: dict[str, dict[str, str]] = {}
-    for key, value in (values or {}).items():
-        if value is None or isinstance(value, (list, tuple, dict)):
-            continue
-        text = str(value).strip()
-        if text:
-            out[key] = {"stringValue": text}
-    return out
-
-
-def build_created_after_filter(moment: datetime) -> dict[str, Any]:
-    """Build an ``AFTER`` filter on the service-generated createdAt timestamp.
-
-    Reserved timestamps are filterable without spending an indexed-key slot.
-
-    Args:
-        moment: Return only records created strictly after this instant.
-
-    Returns:
-        A single ``metadataFilters`` entry.
-    """
-    return {
-        "left": {"metadataKey": RESERVED_CREATED_AT_KEY},
-        "operator": "AFTER",
-        "right": {"metadataValue": {"dateTimeValue": moment}},
-    }
-
-
-def build_metadata_filters(
-    filters: dict[str, Any],
-) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Split requested filters into server-side expressions and leftovers.
-
-    Indexed keys become ``metadataFilters`` entries (``CONTAINS`` for STRINGLIST
-    keys, ``EQUALS_TO`` otherwise; a list value yields one entry per element).
-    Everything else is returned for in-process filtering.
-
-    Args:
-        filters: Requested ``{key: expected}`` metadata pairs.
-
-    Returns:
-        ``(server_filters, residual_filters)``.
-    """
-    server: list[dict[str, Any]] = []
-    residual: dict[str, Any] = {}
-    for key, expected in (filters or {}).items():
-        if key not in INDEXED_METADATA_KEYS:
-            residual[key] = expected
-            continue
-        operator = "CONTAINS" if key in STRINGLIST_METADATA_KEYS else "EQUALS_TO"
-        values = expected if isinstance(expected, (list, tuple)) else [expected]
-        for value in values:
-            server.append(
-                {
-                    "left": {"metadataKey": key},
-                    "operator": operator,
-                    "right": {"metadataValue": {"stringValue": str(value)}},
-                }
-            )
-    return server, residual
-
-
 # =============================================================================
 # Context assembly (pure)
 # =============================================================================
@@ -255,45 +146,6 @@ class MemoryContextRecord:
     topic: str = ""
     record_id: str = ""
     metadata: dict[str, Any] = field(default_factory=dict)
-
-
-def filter_records_by_metadata(
-    records: list[MemoryContextRecord], filters: dict[str, Any]
-) -> list[MemoryContextRecord]:
-    """Filter records by (non-indexed) metadata in-process.
-
-    A record matches when every ``(key, expected)`` pair is present and equal,
-    or contained when the stored value is a list. Strings compare
-    case-insensitively.
-
-    Args:
-        records: Normalized records from retrieval.
-        filters: Required ``{key: expected}`` pairs; empty means no-op.
-
-    Returns:
-        The matching records, in input order.
-    """
-    if not filters:
-        return list(records)
-
-    def _eq(actual: Any, expected: Any) -> bool:
-        if isinstance(actual, str) and isinstance(expected, str):
-            return actual.strip().lower() == expected.strip().lower()
-        return actual == expected
-
-    def _matches(record: MemoryContextRecord) -> bool:
-        for key, expected in filters.items():
-            if key not in record.metadata:
-                return False
-            actual = record.metadata[key]
-            if isinstance(actual, (list, tuple)):
-                if not any(_eq(item, expected) for item in actual):
-                    return False
-            elif not _eq(actual, expected):
-                return False
-        return True
-
-    return [r for r in records if _matches(r)]
 
 
 def assemble_memory_context(
@@ -440,39 +292,22 @@ class AgentMemory:
             self._client = boto3.client("bedrock-agentcore")
         return self._client
 
-    def retrieve(
-        self,
-        user_id: str,
-        query: str,
-        *,
-        metadata_filters: Optional[dict[str, Any]] = None,
-        created_after: Optional[datetime] = None,
-    ) -> list[MemoryContextRecord]:
+    def retrieve(self, user_id: str, query: str) -> list[MemoryContextRecord]:
         """Retrieve up to :data:`MAX_MEMORIES_IN_CONTEXT` relevant memories.
 
         Args:
             user_id: The validated user id (the actor).
             query: The semantic search query (non-empty).
-            metadata_filters: Optional ``{key: expected}`` pairs; indexed keys
-                are pushed down server-side, the rest filtered in-process.
-            created_after: Optional lower bound on record creation time.
 
         Returns:
             Normalized records, or ``[]`` on timeout/error.
         """
-        namespace_path = derive_long_term_namespace_path(user_id)
-        server_filters, residual_filters = build_metadata_filters(metadata_filters or {})
-        if created_after is not None:
-            server_filters.append(build_created_after_filter(created_after))
 
         def _call() -> list[dict[str, Any]]:
-            search_criteria: dict[str, Any] = {"searchQuery": query}
-            if server_filters:
-                search_criteria["metadataFilters"] = server_filters
             response = self._agentcore_client().retrieve_memory_records(
                 memoryId=self._memory_id,
-                namespacePath=namespace_path,
-                searchCriteria=search_criteria,
+                namespacePath=derive_long_term_namespace(user_id),
+                searchCriteria={"searchQuery": query},
                 maxResults=MAX_MEMORIES_IN_CONTEXT,
             )
             if not isinstance(response, dict):
@@ -495,8 +330,7 @@ class AgentMemory:
         finally:
             executor.shutdown(wait=False)
 
-        normalized = [normalize_record(raw) for raw in raw_records if isinstance(raw, dict)]
-        return filter_records_by_metadata(normalized, residual_filters)
+        return [normalize_record(raw) for raw in raw_records if isinstance(raw, dict)]
 
     def persist(
         self,

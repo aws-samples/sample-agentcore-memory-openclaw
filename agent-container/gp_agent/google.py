@@ -26,14 +26,13 @@ import json
 import logging
 import re
 import secrets
-import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from email.message import EmailMessage
-from email.utils import getaddresses, parseaddr
+from email.utils import getaddresses
 from typing import Any, Optional
 
 from gp_privacy.detect import redact_without_vault
@@ -390,12 +389,3 @@ def _short_mime(mime: str) -> str:
         "application/vnd.google-apps.folder": "folder",
         "application/pdf": "PDF",
     }.get(mime, mime or "file")
-
-
-def sender_name(value: str) -> str:
-    name, addr = parseaddr(value)
-    return name or addr
-
-
-def now_ms() -> int:
-    return int(time.time() * 1000)

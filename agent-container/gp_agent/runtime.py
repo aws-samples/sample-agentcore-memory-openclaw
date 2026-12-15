@@ -1,7 +1,6 @@
 """Per-turn orchestration.
 
-Invocation payload (channel-neutral; built by the Signal relay, the web
-companion or the Cron Lambda)::
+Invocation payload (built by the Signal relay or the cron Lambda)::
 
     {
       "user_id": "owner",            # internal id assigned by the channel
@@ -149,12 +148,17 @@ class AgentRuntime:
         is_cron = invocation_type == CRON_INVOCATION_TYPE
         task_type = str(payload.get("task_type") or message or "scheduled_check").strip()
 
-        if not is_cron:
+        if not is_cron and self._state is not None:
             decision = approval_decision(message)
-            if decision and self._state is not None:
+            if decision:
                 handled = self._handle_approval(user_id, decision)
                 if handled is not None:
                     return handled
+            else:
+                # ✅ only ever answers the message right before it: anything
+                # else drops a waiting email, so a later ✅ (asked for by
+                # who-knows-what) can't send it.
+                self._state.take_pending(user_id)
 
         # Andy's hidden directive: a command in the user's own message switches
         # the persona for this and every later turn (never from cron or tools).

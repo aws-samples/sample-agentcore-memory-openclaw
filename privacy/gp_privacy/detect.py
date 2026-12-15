@@ -28,7 +28,6 @@ STORED_KINDS = (
     "ssn", "itin", "card", "bank_account", "iban", "passport",
     "drivers_license", "password", "api_key", "private_key",
 )
-MASK_ONLY_KINDS = ("one_time_code",)
 # Kinds whose last four characters may be shown (to you and to Andy).
 LAST4_KINDS = frozenset({"card", "bank_account", "iban"})
 

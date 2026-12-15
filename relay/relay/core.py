@@ -223,6 +223,7 @@ _VAULT_ERRORS = {
     "WEAK_PIN": "The PIN must be 6–12 digits.",
     "NEED_OLD_PIN": "A PIN is already set. To change it: /vault pin <old> <new>",
     "INVALID_INPUT": "Labels are lowercase letters, digits, - and _ (up to 40).",
+    "LABEL_TAKEN": "That label is already used. Pick another, or delete the old one first: /vault delete <label> <PIN>",
 }
 
 REVEAL_DELETE_SECONDS = 120

@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from gp_agent.identity import is_valid_user_id, resolve_within
+from gp_agent.identity import is_valid_user_id
 from gp_agent.memory import Confidence, MemoryContextRecord
 from gp_agent.runtime import AgentRuntime, now_hint
 from gp_agent.scheduling import Reminder
@@ -167,12 +167,9 @@ def test_unsafe_user_id_is_rejected(bad):
     assert _runtime().handle_invocation({"user_id": bad})["error"] == "INVALID_USER_ID"
 
 
-def test_identity_helpers(tmp_path):
+def test_identity_helpers():
     assert is_valid_user_id("owner") and is_valid_user_id("u_1-A")
     assert not is_valid_user_id("../x") and not is_valid_user_id("")
-    assert resolve_within(str(tmp_path), "owner").endswith("owner")
-    with pytest.raises(ValueError):
-        resolve_within(str(tmp_path), "..", "escape")
 
 
 def test_agent_failure_returns_agent_error_and_does_not_persist():

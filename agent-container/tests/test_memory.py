@@ -12,11 +12,7 @@ from gp_agent.memory import (
     AgentMemory,
     Confidence,
     MemoryContextRecord,
-    build_created_after_filter,
-    build_event_metadata,
-    build_metadata_filters,
     build_metadata_map,
-    filter_records_by_metadata,
     flatten_metadata,
     normalize_record,
     render_memory_context,
@@ -55,42 +51,8 @@ def test_metadata_round_trip():
     assert flatten_metadata(build_metadata_map(values)) == values
 
 
-def test_build_event_metadata_stringvalue_only_and_drops_empties():
-    out = build_event_metadata({"a": "x", "b": 2, "c": ["no"], "d": None, "e": "  "})
-    assert out == {"a": {"stringValue": "x"}, "b": {"stringValue": "2"}}
-
-
-def test_build_metadata_filters_splits_indexed_from_residual():
-    server, residual = build_metadata_filters(
-        {"category": "person", "entity": ["mom", "dad"], "topic": "birthday"}
-    )
-    assert residual == {"topic": "birthday"}
-    assert {"left": {"metadataKey": "category"}, "operator": "EQUALS_TO",
-            "right": {"metadataValue": {"stringValue": "person"}}} in server
-    contains = [f for f in server if f["operator"] == "CONTAINS"]
-    assert [f["right"]["metadataValue"]["stringValue"] for f in contains] == ["mom", "dad"]
-
-
-def test_build_created_after_filter_uses_reserved_key():
-    moment = datetime(2026, 6, 1, tzinfo=timezone.utc)
-    f = build_created_after_filter(moment)
-    assert f["left"]["metadataKey"] == mem.RESERVED_CREATED_AT_KEY
-    assert f["operator"] == "AFTER"
-
-
 def _rec(content, meta=None, conf=Confidence.INFERRED):
     return MemoryContextRecord(content=content, confidence_class=conf, metadata=meta or {})
-
-
-def test_filter_records_by_metadata_scalar_list_and_case():
-    records = [
-        _rec("a", {"category": "Person", "entity": ["Mom"]}),
-        _rec("b", {"category": "work"}),
-        _rec("c", {}),
-    ]
-    assert [r.content for r in filter_records_by_metadata(records, {"category": "person"})] == ["a"]
-    assert [r.content for r in filter_records_by_metadata(records, {"entity": "mom"})] == ["a"]
-    assert filter_records_by_metadata(records, {}) == records
 
 
 def test_normalize_record_classifies_and_flattens():
@@ -144,16 +106,14 @@ class _Client:
         return self._batch
 
 
-def test_retrieve_uses_namespace_path_and_pushes_filters_down():
+def test_retrieve_uses_namespace_path():
     client = _Client(records=[{"content": {"text": "t"}, "metadata": {"topic": "x"}}])
-    out = AgentMemory("m1", client=client).retrieve(
-        "owner", "q", metadata_filters={"category": "person", "topic": "x"}
-    )
+    out = AgentMemory("m1", client=client).retrieve("owner", "q")
     _, kwargs = client.calls[0]
     assert kwargs["memoryId"] == "m1"
     assert kwargs["namespacePath"] == "user/owner/memory"
     assert "namespace" not in kwargs
-    assert kwargs["searchCriteria"]["metadataFilters"][0]["left"]["metadataKey"] == "category"
+    assert kwargs["searchCriteria"] == {"searchQuery": "q"}
     assert [r.content for r in out] == ["t"]
 
 

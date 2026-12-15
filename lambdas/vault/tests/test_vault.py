@@ -11,8 +11,12 @@ class FakeTable:
     def __init__(self):
         self.items = {}
 
-    def put_item(self, Item):
-        self.items[(Item["user_id"], Item["item"])] = dict(Item)
+    def put_item(self, Item, ConditionExpression=None, ExpressionAttributeNames=None):
+        key = (Item["user_id"], Item["item"])
+        if ConditionExpression and key in self.items:
+            from botocore.exceptions import ClientError
+            raise ClientError({"Error": {"Code": "ConditionalCheckFailedException"}}, "PutItem")
+        self.items[key] = dict(Item)
 
     def get_item(self, Key):
         item = self.items.get((Key["user_id"], Key["item"]))
@@ -124,3 +128,11 @@ def test_add_and_delete(vault):
                                    {"op": "store", "user_id": "owner", "items": [{"kind": "BAD KIND", "value": "x"}]}])
 def test_rejects_bad_input(vault, event):
     assert handle(event, vault, STORE_OPS)["ok"] is False
+
+
+def test_add_never_overwrites_a_stored_secret(vault):
+    handle({"op": "store", "user_id": "owner", "items": [{"kind": "ssn", "value": "123-45-6789"}]}, vault, STORE_OPS)
+    out = handle({"op": "add", "user_id": "owner", "label": "ssn", "value": "000"}, vault, ADMIN_OPS)
+    assert out == {"ok": False, "error": "LABEL_TAKEN"}
+    handle({"op": "set_pin", "user_id": "owner", "new_pin": "246810"}, vault, ADMIN_OPS)
+    assert handle({"op": "reveal", "user_id": "owner", "label": "ssn", "pin": "246810"}, vault, ADMIN_OPS)["value"] == "123-45-6789"

@@ -115,7 +115,7 @@ def _read_runtime_body(response: dict) -> bytes:
 
 
 def _extract_response_text(raw_body: bytes | str) -> Optional[str]:
-    """Return the envelope's non-empty ``text`` on success, else ``None``."""
+    """The envelope's text on success (``""`` = nothing to send), else ``None``."""
     if isinstance(raw_body, bytes):
         raw_body = raw_body.decode("utf-8", errors="replace")
     raw_body = raw_body.strip()
@@ -130,7 +130,7 @@ def _extract_response_text(raw_body: bytes | str) -> Optional[str]:
         logger.warning("Runtime returned a non-success envelope; skipping delivery")
         return None
     text = envelope.get("text")
-    return text.strip() if isinstance(text, str) and text.strip() else None
+    return text.strip() if isinstance(text, str) else ""
 
 
 def _invoke_runtime(runtime_arn: str, user_id: str, task_type: str) -> Optional[str]:
@@ -212,11 +212,17 @@ def lambda_handler(event: dict, context: Any) -> dict:
         summary["processed"] += 1
         text = _invoke_runtime(runtime_arn, user_id, task_type)
         if text is None:
-            summary["skipped"] += 1
+            summary["failed"] += 1
+        elif not text:
+            summary["skipped"] += 1  # a sweep with nothing due
         elif _enqueue(queue_url, user_id, task_type, text, request_id):
             summary["queued"] += 1
         else:
             summary["failed"] += 1
 
     logger.info("Cron cycle complete: %s", json.dumps(summary))
+    if summary["failed"]:
+        # Raising counts as a Lambda error (the cron-errors alarm emails you) and
+        # makes EventBridge Scheduler retry, instead of the reminder vanishing.
+        raise RuntimeError(f"{summary['failed']} reminder(s) not delivered")
     return summary

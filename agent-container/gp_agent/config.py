@@ -27,7 +27,7 @@ DEFAULT_TIMEZONE = "America/Los_Angeles"
 # Earlier turns of the current session replayed to the model (one turn = the
 # user's message plus Andy's reply).
 HISTORY_TURNS = 10
-# Room for Claude Haiku 5.5, whose default thinking counts toward max tokens.
+# Room for long replies (and for models whose thinking counts toward max tokens).
 CHAT_MAX_TOKENS = 8192
 REMINDER_MAX_TOKENS = 2048
 

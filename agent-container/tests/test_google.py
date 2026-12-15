@@ -200,3 +200,12 @@ def test_untrusted_turns_round_trip_through_history():
         {"role": "user", "content": [{"text": "any mail?"}]},
         {"role": "assistant", "content": [{"text": "One from Bob."}]},
     ]
+
+
+def test_any_other_message_drops_the_waiting_email():
+    state = StateStore(FakeTable())
+    state.put_pending("owner", "gmail_send", OutgoingEmail.build("bob@example.com", "x", "y").to_dict())
+    rt = _rt(FakeAgent(reply="Sure."), state=state)
+    rt.handle_invocation({"user_id": "owner", "message": "actually, what's the weather?"})
+    out = rt.handle_invocation({"user_id": "owner", "message": "✅"})
+    assert FakeApi.sent == [] and not out["text"].startswith("✅ Sent")

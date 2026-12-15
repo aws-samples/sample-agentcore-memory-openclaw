@@ -81,18 +81,26 @@ def test_dedup_id_is_stable_for_a_retried_invocation(env):
     assert sqs.sent[0]["MessageDeduplicationId"] == sqs.sent[1]["MessageDeduplicationId"]
 
 
-def test_empty_or_failed_replies_are_skipped(env):
-    runtime = _Runtime(bodies={"quiet": {"ok": True, "text": ""}, "bad": {"ok": False}},
-                       fail_for={"down"})
+def test_nothing_due_is_skipped_quietly(env):
+    _, sqs = env(runtime=_Runtime(bodies={"quiet": {"ok": True, "text": ""}}))
+    out = handler.lambda_handler({"user_ids": ["quiet"]}, _Ctx())
+    assert out["skipped"] == 1 and out["task_type"] == "scheduled_check" and sqs.sent == []
+
+
+@pytest.mark.parametrize("runtime", [_Runtime(bodies={"bad": {"ok": False}}), _Runtime(fail_for={"bad"})])
+def test_a_reminder_that_could_not_be_written_is_an_error(env, runtime):
+    # Raising makes the cron-errors alarm fire and Scheduler retry, instead of
+    # the reminder silently vanishing.
     _, sqs = env(runtime=runtime)
-    out = handler.lambda_handler({"user_ids": ["quiet", "bad", "down"]}, _Ctx())
-    assert out["skipped"] == 3 and out["task_type"] == "scheduled_check"
+    with pytest.raises(RuntimeError):
+        handler.lambda_handler({"user_ids": ["bad"]}, _Ctx())
     assert sqs.sent == []
 
 
-def test_queue_failure_is_counted(env):
+def test_queue_failure_is_an_error(env):
     env(sqs=_SQS(fail=True))
-    assert handler.lambda_handler({"user_ids": ["owner"]}, _Ctx())["failed"] == 1
+    with pytest.raises(RuntimeError):
+        handler.lambda_handler({"user_ids": ["owner"]}, _Ctx())
 
 
 def test_stops_when_time_budget_is_low(env):

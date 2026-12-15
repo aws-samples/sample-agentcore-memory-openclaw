@@ -89,9 +89,13 @@ pip install websockets && (cd relay && pytest -q)
 - Memory, settings and the outbound queue are encrypted with a customer-managed
   KMS key. Records and events expire (`MEMORY_RECORD_EXPIRY_DAYS`,
   `EVENT_EXPIRY_DAYS`).
-- Logs never contain message text.
-- Not yet built: Presidio redaction and the vault for SSNs and similar values
-  (Phase 4). Until then, don't send Andy sensitive numbers.
+- Logs never contain message text, and every log group masks SSNs, cards and
+  similar numbers as a backstop.
+- Sensitive numbers you send (SSN, cards, bank accounts, passport...) go to an
+  encrypted vault before Andy sees them; Andy only gets a placeholder. Values
+  come back only through `/vault reveal <label> <PIN>` on Signal.
+- Google tokens stay in AgentCore Identity. Email, calendar and Drive content
+  is treated as untrusted, and an email goes out only after you reply ✅.
 
 ## License
 

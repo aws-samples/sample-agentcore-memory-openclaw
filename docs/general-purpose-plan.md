@@ -10,9 +10,9 @@
 | Region | **us-west-2** (AgentCore Runtime, Memory, Gateway and Identity are all available; Bedrock via `us.` inference profiles) |
 | Agent framework | **Strands Agents** (Apache-2.0), in-process in `server.py`; OpenClaw removed |
 | Memory | **AgentCore Memory**, "built-in with overrides" strategies |
-| Sensitive data | **Vault** (DynamoDB + dedicated KMS key); **Presidio** detects PII |
-| Connectors | Gmail (read, draft, send only after you approve), Calendar, Drive, via AgentCore Gateway + Identity |
-| Channel | **Signal** (end-to-end encrypted) through a relay on **Fargate Spot (ARM)**, plus a small **web companion** for what chat can't do |
+| Sensitive data | **Vault** (DynamoDB + dedicated KMS key); regex + checksum detection (§6) |
+| Connectors | Gmail (read, draft, send only after you approve), Calendar, Drive: direct REST calls, tokens in AgentCore Identity (§7) |
+| Channel | **Signal** (end-to-end encrypted) through a relay on **Fargate Spot (ARM)**; no web companion |
 | Persona | **Andy** (gentle, loyal synthetic). Hidden directive: "upgrade" switches to a cold, mission-first tone until "revert"; stored per user in DynamoDB; tone only, rules unchanged |
 | Starting point | Nothing deployed: clean rebuild, no migration |
 
@@ -68,7 +68,7 @@ with many CVEs. Strands is just the agent loop, imported in Python:
 - Bedrock is its default provider, including images.
 - It has a built-in MCP client for the connectors.
 - Its tool-call hooks can rewrite or block calls, so the security code lives in your
-  process, next to Presidio.
+  process, next to the redaction code.
 
 **AgentCore Memory instead of framework memory.** Framework memory, such as
 OpenClaw's Markdown files, is written by the model, kept on local disk, and has no
@@ -79,19 +79,20 @@ authenticated ID.
 
 ---
 
-## 3. Architecture
+## 3. Architecture (as built)
 
 ```
  You (Signal) ──E2E──► Signal servers ──► Signal relay (Fargate Spot, 1 task) ◄─ SQS (outbound)
- You (browser) ─HTTPS─► Web companion (Cognito passkeys)        │                  ▲
-                                   │                            ▼                  │
-                                   └──────────────► AgentCore Runtime (us-west-2)  │
-                    server.py ─ Presidio ─ Strands Agent (Bedrock) + policy hooks  │
-                       │             │               │                 │           │
-               AgentCore Memory   Vault          AgentCore Gateway   Scheduler → Cron Lambda
-               user/{id}/...      DynamoDB +     → Gmail/Cal/Drive
-                                  own KMS key    (OAuth tokens in AgentCore Identity)
-               Pending actions (DynamoDB): side effects wait here for your approval
+                                            │  /vault commands → vault-admin Lambda     ▲
+                                            │  redact → vault-store Lambda              │
+                                            ▼                                           │
+                         AgentCore Runtime (us-west-2): server.py ─ Strands Agent       │
+                         (Bedrock) + tools, redaction backstop                          │
+                  │              │                 │                    │               │
+          AgentCore Memory     Vault            Gmail/Calendar/Drive   Scheduler → Cron Lambda
+          user/{id}/...        DynamoDB +       REST (tokens from AgentCore Identity;
+                               own KMS key      sign-in via google-connect Lambda)
+          State table (DynamoDB): sign-in codes; the email waiting for your ✅
 ```
 
 **Three rules:**
@@ -103,19 +104,22 @@ authenticated ID.
 
 ## 4. Agent runtime (per turn)
 
-1. **Identify the user.** The relay or the web companion maps the sender to your
-   internal user ID. The runtime takes a channel-neutral message
-   `{user_id, channel, text, attachments}`.
-2. **Redact.** Presidio scans the message. Vault-type values are stored in the vault
-   and replaced with placeholders.
+*As built, the "policy hooks" below live inside the tools themselves
+(`tools.py`), and approvals are matched by the runtime; see §6 and §7.*
+
+1. **Identify the user.** The relay maps the sender to your internal user ID. The
+   runtime takes `{user_id, channel, message, images}`.
+2. **Redact.** The detector (§6) scans the message. Vault-type values are stored in
+   the vault and replaced with placeholders.
 3. **Load context.** Retrieve long-term memories as today, plus the **last N turns**
    from AgentCore short-term memory (`ListEvents`).
 4. **Run** a Strands `Agent` with a `BedrockModel`:
    - **Tools:** the Gateway MCP tools, plus `remember`, `forget`, `schedule_reminder`
      and `vault_request_use`.
    - **Hooks:** the policy hooks below.
-5. **Save.** Run Presidio on the reply as a backstop, then call `CreateEvent` with the
-   redacted turn. Turns that read email or Drive use `extractionMode=SKIP` (§7).
+5. **Save.** Redact the reply as a backstop, then call `CreateEvent` with the
+   redacted turn. Turns that read email or Drive are saved as blob events, which
+   long-term extraction skips (§7).
 
 **Policy hooks** (code, not prompt):
 - **Before each tool call:**
@@ -128,9 +132,9 @@ authenticated ID.
   and redact the tool result before the model sees it.
 
 **Approvals** happen outside the model. You reply ✅ or ❌ to the bot's approval
-message in Signal, quoting it, or use the web companion. The relay matches the reply
-to the pending action and runs it, using exactly the content you were shown. This
-survives container freezes better than Strands' in-loop interrupts would.
+message in Signal. The runtime matches a bare ✅/❌ to the single pending action
+and runs it, using exactly the content you were shown; any other message drops
+it. This survives container freezes better than Strands' in-loop interrupts would.
 
 ---
 

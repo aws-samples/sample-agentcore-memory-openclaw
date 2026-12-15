@@ -5,8 +5,7 @@ history (from AgentCore Memory) and that turn's tools. The agent object is
 throwaway; the conversation lives in AgentCore Memory, so any runtime instance
 can serve any turn.
 
-No temperature/top_p: Claude Haiku 5.5 rejects non-default sampling values,
-and keeping them unset keeps models swappable.
+No temperature/top_p: left at the model defaults, which keeps models swappable.
 """
 
 from __future__ import annotations
