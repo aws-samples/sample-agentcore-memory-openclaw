@@ -954,6 +954,25 @@ Resources:
           MaximumRetryAttempts: 3
           MaximumEventAgeInSeconds: 3600
 
+  # The morning email check (gp_agent/email_check.py): unanswered questions,
+  # promises the owner made, and answers the owner is owed.
+  EmailCheckSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub '${AWS::StackName}-email-check'
+      GroupName: !Ref CronSchedulerGroup
+      ScheduleExpression: cron(10 8 * * ? *)
+      ScheduleExpressionTimezone: !Ref UserTimezone
+      FlexibleTimeWindow:
+        Mode: 'OFF'
+      Target:
+        Arn: !GetAtt CronLambda.Arn
+        RoleArn: !GetAtt CronSchedulerRole.Arn
+        Input: '{"user_ids": ["owner"], "task_type": "email-check"}'
+        RetryPolicy:
+          MaximumRetryAttempts: 3
+          MaximumEventAgeInSeconds: 3600
+
   # The morning news digest (gp_agent/news.py), just after the calendar check.
   NewsDigestSchedule:
     Type: AWS::Scheduler::Schedule

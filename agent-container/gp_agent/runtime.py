@@ -47,7 +47,7 @@ from .persona_mode import (
     detect_mode_command,
     mode_change_note,
 )
-from . import calendar_check, news, recap
+from . import calendar_check, email_check, news, recap
 from .scheduling import ReminderScheduler, build_cron_nudge_prompt, interpret_cron_response
 from .google import OutgoingEmail
 from .tools import APPROVE, Permissions, TurnContext, build_tools
@@ -175,6 +175,8 @@ class AgentRuntime:
 
         if is_cron and task_type == calendar_check.TASK_TYPE:
             return self._check_calendar(user_id, mode)
+        if is_cron and task_type == email_check.TASK_TYPE:
+            return self._check_email(user_id, mode)
         if is_cron and task_type == news.TASK_TYPE:
             return self._news_digest(user_id, mode)
 
@@ -329,6 +331,40 @@ class AgentRuntime:
         if text:
             self._save_daily_message(user_id, now, "calendar check", text)
         return self._daily_result(calendar_check.TASK_TYPE, text)
+
+    def _check_email(self, user_id: str, mode: PersonaMode) -> dict[str, Any]:
+        """The morning email check (see :mod:`gp_agent.email_check`)."""
+        from .google import GoogleApi, NotConnected
+
+        if self._google is None or self._state is None:
+            return self._daily_result(email_check.TASK_TYPE, "")
+        now = datetime.now(self._tz)
+        today = now.date().isoformat()
+        try:
+            record = self._state.get_daily("mailcheck", user_id)
+            if record["date"] == today:  # a retry
+                return self._daily_result(email_check.TASK_TYPE, record["text"])
+            mentioned = {k: d for k, d in record["mentioned"].items()
+                         if (now.date() - date.fromisoformat(d)).days < 45}
+            try:
+                threads = GoogleApi(self._google.access_token(user_id)).gmail_threads(
+                    email_check.QUERIES, email_check.THREADS_PER_QUERY)
+            except (NotConnected, PermissionError):  # the calendar check says so
+                return self._daily_result(email_check.TASK_TYPE, "")
+            text = ""
+            found = email_check.candidates(threads, mentioned, now)
+            if found:
+                picks = email_check.parse_reply(self._writer(mode, now)(email_check.build_prompt(found)), found)
+                mentioned.update({c.key: today for c, _ in picks})
+                text, _ = redact_and_store("\n\n".join(m for _, m in picks), user_id, self._vault)
+            logger.info("Email check: threads=%d considered=%d", len(threads), len(found))
+            self._state.put_daily("mailcheck", user_id, {"mentioned": mentioned, "date": today, "text": text})
+        except Exception:  # noqa: BLE001
+            logger.exception("Email check failed")
+            return error_envelope("AGENT_ERROR", "The email check failed.")
+        if text:
+            self._save_daily_message(user_id, now, "email check", text)
+        return self._daily_result(email_check.TASK_TYPE, text)
 
     def _news_digest(self, user_id: str, mode: PersonaMode) -> dict[str, Any]:
         """The morning news digest (see :mod:`gp_agent.news`)."""

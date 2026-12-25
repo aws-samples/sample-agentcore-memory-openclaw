@@ -39,7 +39,7 @@ SIGN_IN_MESSAGE = (
     "Ask me what's on your calendar and I'll send you a fresh sign-in link."
 )
 
-_LINK_RE = re.compile(r"https?://|www\.|\b[\w-]+\.(?:com|net|org|io|co|app|example|link|xyz|info)\b", re.IGNORECASE)
+LINK_RE = re.compile(r"https?://|www\.|\b[\w-]+\.(?:com|net|org|io|co|app|example|link|xyz|info)\b", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -144,7 +144,7 @@ def parse_reply(text: str, found: list[Candidate]) -> list[tuple[Candidate, str]
         if kind not in KINDS or (event.days > EARLIEST_DAYS and kind != "travel"):
             continue
         # Links could only have come from the event text, i.e. from someone else.
-        if message and not _LINK_RE.search(message) and all(event is not c for c, _ in picks):
+        if message and not LINK_RE.search(message) and all(event is not c for c, _ in picks):
             picks.append((event, message[:MAX_MESSAGE_CHARS]))
     if not recognized:
         raise ValueError("the reply names no listed event")  # not the same as a quiet day

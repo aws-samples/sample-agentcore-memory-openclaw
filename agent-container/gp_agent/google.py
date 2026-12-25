@@ -32,6 +32,7 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from email.message import EmailMessage
 from email.utils import getaddresses
 from itertools import zip_longest
@@ -216,6 +217,27 @@ class GoogleApi:
             raise GoogleError("Gmail found matches but they couldn't be read right now.")
         return emails
 
+    def gmail_threads(self, queries: tuple[str, ...], per_query: int) -> list[dict[str, Any]]:
+        """Whole conversations matching any of ``queries``, messages oldest first."""
+        def read(tid: str) -> dict[str, Any]:
+            messages = []
+            for msg in self._get(f"{GMAIL}/threads/{tid}", format="full").get("messages", []):
+                labels, headers = msg.get("labelIds", []), _headers(msg)
+                if {"DRAFT", "TRASH", "SPAM"} & set(labels):
+                    continue
+                messages.append({
+                    "id": msg["id"], "mine": "SENT" in labels, "from": headers.get("from", ""),
+                    "to": headers.get("to", ""), "subject": headers.get("subject", ""),
+                    "at": datetime.fromtimestamp(int(msg["internalDate"]) / 1000, timezone.utc),
+                    "bulk": _is_bulk(headers), "body": _body_text(msg.get("payload") or {}),
+                })
+            return {"id": tid, "subject": messages[0]["subject"] if messages else "", "messages": messages}
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            pages = pool.map(lambda q: self._get(f"{GMAIL}/threads", q=q, maxResults=per_query), queries)
+            ids = dict.fromkeys(t["id"] for page in pages for t in page.get("threads", []))
+            return [t for t in pool.map(read, ids) if t["messages"]]
+
     def gmail_create_draft(self, email: "OutgoingEmail") -> str:
         body = {"message": email.to_gmail()}
         return _request("POST", f"{GMAIL}/drafts", self._token, body=body).get("id", "")
@@ -380,6 +402,14 @@ def _safe_id(value: str) -> str:
     if not re.fullmatch(r"[A-Za-z0-9_-]{6,200}", value):
         raise GoogleError("That id doesn't look right; use an id from a search result.")
     return value
+
+
+def _is_bulk(headers: dict[str, str]) -> bool:
+    """Newsletters, notifications and other mail no person is waiting on."""
+    return ("list-unsubscribe" in headers or "list-id" in headers
+            or headers.get("precedence", "").lower() in ("bulk", "list", "junk")
+            or headers.get("auto-submitted", "no").lower() != "no"
+            or bool(re.search(r"no-?_?reply|do-?not-?reply|notifications?@", headers.get("from", ""), re.IGNORECASE)))
 
 
 def _headers(msg: dict[str, Any]) -> dict[str, str]:

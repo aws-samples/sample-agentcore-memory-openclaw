@@ -282,6 +282,13 @@ local time. The runtime reads the next 14 days, drops frequent repeats, declined
 events and anything already mentioned, and the model (no tools) picks what needs
 preparing for. Most days it sends nothing. A message containing a link is dropped.
 
+**Morning email check.** `email-check` runs at 8:10 (`gp_agent/email_check.py`).
+It reads two weeks of inbox and sent conversations and raises at most three:
+someone waiting for an answer, a promise with no sign it was kept, or an answer
+the owner is still owed. Code
+decides who wrote last and drops bulk mail; the model has no tools. Each
+conversation is raised once, unless it gets a new message.
+
 **Morning news digest.** `news-digest` runs at 8:05 local time, one section per topic.
 The runtime fetches each topic's RSS/Atom sites (public addresses only), or a Bing
 news search for topics without sites. The model (no tools) groups items into stories
