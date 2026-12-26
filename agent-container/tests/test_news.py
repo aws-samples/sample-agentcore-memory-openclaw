@@ -8,6 +8,7 @@ import pytest
 
 from gp_agent import news
 from gp_agent.news import FeedError, Item, NewsSettings
+from gp_agent.persona import NEWS_PERSONA
 from gp_agent.runtime import AgentRuntime
 from gp_agent.state import StateStore
 from tests.test_google import FakeTable
@@ -209,6 +210,7 @@ class NewsAgent(FakeAgent):
 
     def compose_reminder(self, *, system_prompt, message):
         super().compose_reminder(system_prompt=system_prompt, message=message)
+        self.personas = [*getattr(self, "personas", []), system_prompt]
         return "It happened." if message.startswith("Write the") else self.reply
 
 
@@ -220,6 +222,7 @@ def test_digest_is_sent_once_and_stories_are_not_repeated(monkeypatch):
     assert "**World news**\nIt happened.\n• Title a (Site a)\nhttps://a.example/x" in out["text"]
     assert "**US news**\nNo news today." in out["text"] and "<untrusted_data" in agent.reminder_calls[0]
     assert len(agent.reminder_calls) == 2 and memory.extract_flags == [False]
+    assert agent.personas == ["P", NEWS_PERSONA]  # scoring needs the full persona, writing doesn't
     retry = NewsAgent(reply="[]")
     assert _rt(retry, state=state).handle_invocation(PAYLOAD)["text"] == out["text"] and not retry.reminder_calls
     # The next day the sent article is gone and its story is listed as told.
@@ -227,6 +230,22 @@ def test_digest_is_sent_once_and_stories_are_not_repeated(monkeypatch):
     later = NewsAgent(reply="[]")
     assert _rt(later, state=state).handle_invocation(PAYLOAD)["text"].count("No news today.") == 4
     assert "Title a" not in later.reminder_calls[0] and "- Big thing" in later.reminder_calls[0]
+
+
+def test_summaries_come_from_the_articles_not_the_label():
+    story = news.Story("Leader signs bill", [0], _items("a"))
+    prompt = news.build_paragraph_prompt(news.Section(_topics("A")[0], [story], [], []))
+    assert "Title a" in prompt and "Leader signs bill" not in prompt
+
+
+def test_a_sentence_that_only_repeats_is_dropped():
+    told = ("In Pakistan, a suicide bombing at a funeral in Khyber province killed at least 21 people, with no "
+            "claim of responsibility.")
+    again = "A suicide bombing at a funeral in Pakistan killed at least 21 people."
+    update = "A suicide bombing at a funeral in Pakistan killed at least 25 people."
+    assert news.drop_repeats(f"{told} {again} Floods hit Kinshasa.") == f"{told} Floods hit Kinshasa."
+    for text in (f"{told} {update}", f"{again} {told}", "It rained. It rained.", ""):
+        assert news.drop_repeats(text) == text
 
 
 def test_an_empty_topic_gets_a_second_look():

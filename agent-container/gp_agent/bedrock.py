@@ -70,7 +70,8 @@ class StrandsAgent:
     def __init__(self, model_id: str, *, enable_prompt_cache: bool = True) -> None:
         cache = {"cache_config": CacheConfig(strategy="auto")} if enable_prompt_cache else {}
         self._chat_model = BedrockModel(model_id=model_id, max_tokens=CHAT_MAX_TOKENS, **cache)
-        self._reminder_model = BedrockModel(model_id=model_id, max_tokens=REMINDER_MAX_TOKENS, **cache)
+        # Not cached: each prompt is sent once, so storing it would only cost extra.
+        self._reminder_model = BedrockModel(model_id=model_id, max_tokens=REMINDER_MAX_TOKENS)
 
     def chat(
         self,

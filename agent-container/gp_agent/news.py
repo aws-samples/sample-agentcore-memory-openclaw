@@ -596,7 +596,19 @@ def find_stories(items: list[Item], topics: list[dict[str, Any]], told: list[str
 
 def write_paragraphs(sections: list[Section], ask: Callable[[str], str]) -> list[str]:
     with ThreadPoolExecutor(max_workers=MAX_TOPICS) as pool:
-        return list(pool.map(lambda s: ask(build_paragraph_prompt(s)) if s.stories else "", sections))
+        return list(pool.map(lambda s: drop_repeats(ask(build_paragraph_prompt(s))) if s.stories else "", sections))
+
+
+def drop_repeats(paragraph: str) -> str:
+    """Without the sentences whose telling words were all in an earlier one."""
+    kept, before = [], []
+    for sentence in re.split(r"(?<=[.!?])\s+(?=[A-Z])", paragraph.strip()):
+        mine = words(sentence)
+        if len(mine) >= 4 and any(mine <= earlier for earlier in before):
+            continue
+        kept.append(sentence)
+        before.append(mine)
+    return " ".join(kept)
 
 
 def _clock(item: Item) -> str:
@@ -604,8 +616,9 @@ def _clock(item: Item) -> str:
 
 
 def build_paragraph_prompt(section: Section) -> str:
+    # Without the stories' labels: a wrong one ("signs" for "will sign") was repeated.
     listing = "\n\n".join(
-        f"Story {n}: {s.label}\n" + "\n".join(
+        f"Story {n}:\n" + "\n".join(
             f"- [{i.source}{_clock(i)}] {i.title}" + (f" | {i.summary}" if i.summary else "") for i in s.items[:5])
         for n, s in enumerate(section.stories, 1))
     return (
