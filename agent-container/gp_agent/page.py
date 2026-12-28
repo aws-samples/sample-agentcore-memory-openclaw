@@ -29,9 +29,11 @@ MAX_PAGE_BYTES = 3_000_000
 MAX_CHARS = 15_000
 MAX_PAGE_LINKS = 15
 MIN_CHARS = 200  # less than this is a menu or a "turn on JavaScript" notice
+MIN_PREVIEW_CHARS = 40
 TIMEOUT_SECONDS = 10
 KEPT_LINKS = 100  # remembered between messages, so "open the second one" works
 _URL_RE = re.compile(r"https?://[^\s<>\"'\\]+")
+_LOGIN_RE = re.compile(r"/(login|signin|sign-in)\b", re.IGNORECASE)
 _DATA_RE = re.compile(rb"<script[^>]*application/ld\+json[^>]*>(.*?)</script>", re.DOTALL | re.IGNORECASE)
 _MARKDOWN_LINK_RE = re.compile(r"\[([^\[\]]*)\]\(([^()\s]*(?:\([^()\s]*\)[^()\s]*)*)\)")
 
@@ -100,6 +102,8 @@ def _download(url: str) -> tuple[str, bytes]:
 def read(url: str) -> Page:
     """Raises :class:`PageError`."""
     final, data = _download(url)
+    if _LOGIN_RE.search(urllib.parse.urlsplit(final).path) and _same(final) != _same(url):
+        raise PageError(f"{urllib.parse.urlsplit(final).hostname} only shows that page to people who sign in.")
     return extract(final, data)
 
 
@@ -144,10 +148,14 @@ def extract(url: str, data: bytes) -> Page:
         return words
 
     text = "\n".join([*facts(data), _MARKDOWN_LINK_RE.sub(unlink, text).strip()])
-    if len(text) < MIN_CHARS:
-        raise PageError("That page has no readable text without a full browser.")
     metadata = trafilatura.extract_metadata(data)
-    title = " ".join((metadata.title if metadata else None or "").split())[:200]
+    if len(text) < MIN_CHARS:
+        # Social media: a public post still has the preview that apps show for a link.
+        preview = " ".join(((metadata.description if metadata else "") or "").split())
+        if len(preview) < MIN_PREVIEW_CHARS:
+            raise PageError("That page has no readable text without a full browser.")
+        text = f"[Only this short preview is readable, not the whole page.]\n{preview[:MAX_CHARS]}\n{text.strip()}"
+    title = " ".join(((metadata.title if metadata else "") or "").split())[:200]
     return Page(url, title, text, [(words, link) for link, words in links.items() if len(link) <= 500][:MAX_PAGE_LINKS])
 
 

@@ -91,6 +91,19 @@ def test_extracts_text_and_links():
         page.extract("https://m.example/", b"<html><body>Please turn on JavaScript.</body></html>")
 
 
+def test_a_post_without_text_gives_its_preview():
+    data = b"""<html><head><title>Some Page</title><meta property="og:description"
+        content="Stocks are lower on Monday after chip restrictions hit the markets..."></head><body></body></html>"""
+    found = page.extract("https://social.example/posts/1", data)
+    assert found.title == "Some Page" and "Only this short preview" in found.text and "Stocks are lower" in found.text
+
+
+def test_a_sign_in_page_is_not_the_page(monkeypatch):
+    monkeypatch.setattr(page, "_download", lambda url: ("https://social.example/login/?next=x", HTML))
+    with pytest.raises(PageError, match="sign in"):
+        page.read("https://social.example/item/1")
+
+
 def test_ingredients_and_prices_come_from_the_page_data():
     data = (b'<script type="application/ld+json">{"@graph": [{"@type": "Recipe", "recipeIngredient": '
             b'["2 eggs", "1 cup &amp; a bit"]}, {"name": "Lamp", "offers": {"price": 59.99, "priceCurrency": "USD"}}]}</script>'

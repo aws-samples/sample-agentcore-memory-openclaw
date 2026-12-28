@@ -276,7 +276,8 @@ def build_tools(ctx: TurnContext) -> list[Any]:
     def read_page(url: str) -> str:
         """Open a public web page and read its text. Use it when a search extract
         isn't enough (hours, a recipe, details of an article), or when the user
-        sends a link or asks you to open one.
+        sends a link or names a page. Without its address, find it with
+        web_search first, then open the best result; don't ask for the link.
 
         Args:
             url: The full address, copied exactly from the user's message, a
@@ -288,7 +289,7 @@ def build_tools(ctx: TurnContext) -> list[Any]:
         link = page.known(url, ctx.links, ctx.state, ctx.user_id)
         if not link:
             return ("Refused: you can only open an exact link from the user's message, a search, the news or a "
-                    "page you read. Use web_search to find the page, or ask the user to paste the link.")
+                    "page you read. Use web_search to find the page, then open the result.")
         ctx.actions.append("read_page")  # before the download: failures count towards the limit
         try:
             found = page.read(link)
