@@ -3,5 +3,7 @@
 boto3>=1.43.127
 # Strands Agents (Apache-2.0): the agent loop and tool calling.
 strands-agents==1.69.0
+# Main text of a web page (Apache-2.0).
+trafilatura==2.4.0
 # IANA timezone data for zoneinfo (slim images may lack /usr/share/zoneinfo).
 tzdata>=2025.2

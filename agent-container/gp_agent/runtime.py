@@ -39,6 +39,7 @@ from zoneinfo import ZoneInfo
 from .config import CRON_INVOCATION_TYPE, DEFAULT_TIMEZONE, HISTORY_TURNS
 from .identity import is_valid_user_id
 from .memory import AgentMemory, assemble_memory_context, render_memory_context
+from .page import links_in
 from .persona import NEWS_PERSONA, build_system_prompt
 from .persona_mode import (
     InMemoryModeStore,
@@ -210,6 +211,9 @@ class AgentRuntime:
                     write=self._writer(now),
                 )
                 history = self._memory.recent_turns(user_id, session_id, self._history_turns)
+                # Links the user sent, not those in Andy's replies: he could have made one up.
+                ctx.links = links_in("\n".join([message, *(
+                    block.get("text", "") for m in history if m["role"] == "user" for block in m["content"])]))
                 response_text = self._agent.chat(
                     system_prompt=system_prompt,
                     history=history,

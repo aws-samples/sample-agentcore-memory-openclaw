@@ -18,6 +18,7 @@ addresses come from chat, so only public addresses are ever fetched.
 from __future__ import annotations
 
 import html
+import http.client
 import ipaddress
 import json
 import logging
@@ -227,12 +228,47 @@ class _PublicRedirects(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+def _check_peer(connection: http.client.HTTPConnection) -> None:
+    """A name can point somewhere else by the time it is used, so look again."""
+    if not ipaddress.ip_address(connection.sock.getpeername()[0].split("%")[0]).is_global:
+        connection.close()
+        raise FeedError("That address isn't on the public internet.")
+
+
+class _PublicHTTP(http.client.HTTPConnection):
+    def connect(self) -> None:
+        super().connect()
+        _check_peer(self)
+
+
+class _PublicHTTPS(http.client.HTTPSConnection):
+    def connect(self) -> None:
+        super().connect()
+        _check_peer(self)
+
+
+class _PublicHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):  # noqa: ANN001
+        return self.do_open(_PublicHTTP, req)
+
+
+class _PublicHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):  # noqa: ANN001
+        return self.do_open(_PublicHTTPS, req)
+
+
+def public_opener(name: str) -> urllib.request.OpenerDirector:
+    """Opens public addresses only, redirects included. ``name`` tells sites who asks."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _PublicRedirects(),
+                                         _PublicHTTPHandler(), _PublicHTTPSHandler())
+    opener.addheaders = [("User-Agent", f"Mozilla/5.0 (compatible; {name})")]
+    return opener
+
+
 def _download(url: str) -> bytes:
     check_public_url(url)
-    request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; feed reader)"})
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _PublicRedirects())
     try:
-        with opener.open(request, timeout=FETCH_TIMEOUT_SECONDS) as response:
+        with public_opener("feed reader").open(url, timeout=FETCH_TIMEOUT_SECONDS) as response:
             data = response.read(MAX_FEED_BYTES + 1)
     except FeedError:
         raise

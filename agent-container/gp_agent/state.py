@@ -8,6 +8,7 @@ Keys (``pk``):
 - ``calcheck#<user_id>``, ``news#<user_id>``: what the morning calendar check
   and news digest already mentioned, and today's message; 60 days.
 - ``newsday-<date>#<user_id>``: that day's news stories, for recaps; 400 days.
+- ``links#<user_id>``: the last links Andy was shown, which he may open; 60 days.
 - ``seen#<user_id>``: the days the user last wrote; 60 days.
 
 Expiry is also checked on read (DynamoDB TTL deletes lazily).

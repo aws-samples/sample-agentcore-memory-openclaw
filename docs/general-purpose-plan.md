@@ -269,6 +269,7 @@ hosted ConsentPortal needs an inbound IdP, which is overkill for one user.
 |---|---|
 | `gmail_search`, `gmail_find`, `gmail_read`, `calendar_events`, `drive_search`, `drive_read` | Allowed. Marks the turn untrusted; results are masked and wrapped in `<untrusted_data>` |
 | `web_search` (AgentCore `InvokeWebSearch`, 3 per turn) | Allowed. Same untrusted handling; queries containing vault placeholders or sensitive numbers are refused |
+| `read_page` (plain download, 3 per turn) | Allowed, for links from the user, a search, the news or a page just read; never an address the model wrote or a link from email. Public addresses only. Same untrusted handling |
 | `gmail_draft`, `calendar_add` (own calendar, `sendUpdates=none`, no attendees) | Allowed; a notice in the reply says what happened |
 | `gmail_send` | Stored with its own id (1 hour). Your 👍 on the message showing it sends exactly that email, without the model; 👎 cancels |
 | `calendar_change` (move, rename, edit; `sendUpdates=none`) | Same 👍 flow, showing the current time and the change. Refused when someone else organizes the event. No deleting, no guest changes |

@@ -131,7 +131,7 @@ def test_full_turn_retrieves_loads_history_and_persists_raw_message():
     assert "America/Los_Angeles" in call["message"]
     assert set(call["tools"]) == {"schedule_reminder", "list_reminders", "cancel_reminder",
                                   "remember", "search_memories", "forget_memory", "vault_items",
-                                  "web_search"}
+                                  "web_search", "read_page"}
     # The original message (without the time context) is what gets persisted.
     _, session, messages = memory.persisted[0]
     assert session == "s1"
